@@ -53,16 +53,13 @@ impl Hooks {
 }
 
 impl Server {
-    /// Re-read the `snapshot-test-*` values after a CONFIG SET. Called from
-    /// `config_set`; absent values mean the hook is off.
-    ///
-    /// ADR-0010 (c) 4c-B B6: the copy-step spin and sleep modes are mutually
-    /// exclusive. A CONFIG SET that would make both non-zero is refused; the
-    /// caller reverts the stored config and returns a Valkey-shaped
-    /// `-ERR CONFIG SET failed ...`, so the first mode stays in force.
-    #[allow(clippy::disallowed_methods)] // FUNNEL: the only sanctioned setter site (4e-2h carry (a)).
-    pub(super) fn apply_gate_negative_config(
-        &mut self,
+    /// ADR-0010 (c) 4c-B B6 fix round 1: validate the copy-step spin/sleep
+    /// combination **before** `config_set` applies any derived state (a
+    /// refused multi-parameter SET must leave `snapshot_pump_max_us`, the hash
+    /// limits and every other derived field untouched, not only the config
+    /// map).
+    pub(super) fn validate_gate_negative_config(
+        &self,
     ) -> Result<(), (&'static [u8], &'static str)> {
         let sleep_us = self
             .config
@@ -86,6 +83,31 @@ impl Server {
                 "snapshot-test-copy-step-sleep-us and snapshot-test-copy-step-spin-us are mutually exclusive",
             ));
         }
+        Ok(())
+    }
+
+    /// Re-read the `snapshot-test-*` values after a CONFIG SET. Called from
+    /// `config_set`; absent values mean the hook is off.
+    ///
+    /// ADR-0010 (c) 4c-B B6: the copy-step spin and sleep modes are mutually
+    /// exclusive. The refusal itself is validated before any derived-state
+    /// apply (see [`Self::validate_gate_negative_config`]); this repeats the
+    /// check defensively.
+    #[allow(clippy::disallowed_methods)] // FUNNEL: the only sanctioned setter site (4e-2h carry (a)).
+    pub(super) fn apply_gate_negative_config(
+        &mut self,
+    ) -> Result<(), (&'static [u8], &'static str)> {
+        self.validate_gate_negative_config()?;
+        let sleep_us = self
+            .config
+            .get(b"snapshot-test-copy-step-sleep-us".as_slice())
+            .and_then(|value| i64v(value))
+            .map_or(0, |value| value.max(0) as u64);
+        let spin_us = self
+            .config
+            .get(b"snapshot-test-copy-step-spin-us".as_slice())
+            .and_then(|value| i64v(value))
+            .map_or(0, |value| value.max(0) as u64);
         self.gate_negative.attach_sleep_us = self
             .config
             .get(b"snapshot-test-attach-sleep-us".as_slice())

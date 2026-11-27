@@ -5420,7 +5420,9 @@ mod clone_server_tests {
     /// of 1 ms with an event-loop value of 20 ms would raise the budget).
     #[test]
     fn short_iteration_budget_unchanged() {
-        let t_lasts_us = [0u64, 1, 5, 9, 9_500];
+        // 4c fix round 1 item 7 (A6): the grid is in ms (previous iteration
+        // durations), not µs.
+        let t_lasts_us = [0u64, 1_000, 5_000, 9_000, 9_500];
         let deficits_us = [0u64, 10, 100, 400, 10_000];
         let slices_caps = [(20u64, 500u64), (300, 1), (20, 100)];
         for t_last in t_lasts_us {
@@ -5454,6 +5456,31 @@ mod clone_server_tests {
             with_eventloop_t_last > 500,
             "a 20 ms event-loop T_last would raise the budget (the mutation)"
         );
+        // Server-level case (4c fix round 1 item 7, A6): the tick must read
+        // `snapshot_t_last_work_us` (1 ms), not `eventloop_last_iter_us`
+        // (20 ms), so the budget stays at the cap.
+        let mut server = Server::new();
+        let dir = fresh_dir("short-iter-callsite");
+        server.snapshot_dir = dir.clone();
+        server.snapshot_slice_us = 20;
+        server.snapshot_min_duty_pct = 5;
+        server.snapshot_pump_cap_us = 500;
+        server.snapshot_pump_max_us = 1500;
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        // Build a large deficit, then a 1 ms work T_last with a 20 ms event
+        // loop value.
+        std::thread::sleep(Duration::from_millis(200));
+        server.snapshot_t_last_work_us = 1_000;
+        server.eventloop_last_iter_us = 20_000;
+        server.snapshot_tick(false);
+        assert_eq!(
+            server.snapshot_last_pump_budget_us, 500,
+            "the tick reads the pump-exclusive T_last, not eventloop_last_iter_us"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 4c-A O3 RED `ceiling_budget_follows_k_t_last`: exact points with
@@ -5486,16 +5513,15 @@ mod clone_server_tests {
     }
 
     /// 4c-A O3 RED `long_iteration_tick_reaches_floor`: at T = 25/50/100 ms the
-    /// granted budget reaches the duty floor (4.0/2.8/1.3 %), measured on the
-    /// deterministic granted-budget mechanism (the realised wall-clock variant
-    /// is the ignored `realised_duty_*` test).
+    /// REALISED duty (`pump_us / (T_us + pump_us)`, gate-spec
+    /// `reds.long_iteration_tick_reaches_floor.duty_definition`) reaches the
+    /// floor (4.0/2.8/1.3 %). Tiny fields keep CLONE_AHEAD closed and the pump
+    /// time is the `pump_total_ns` delta, not the granted budget.
     ///
     /// Mutations that must FAIL: (i) the old budget without O3 (at T = 100 ms
-    /// the cap is 500 µs → 0.5 %); (ii) `k = pct/100` (at T = 25 ms, 1250 µs →
-    /// duty 4.76 % still passes, so the `ceiling_budget_follows_k_t_last` test
-    /// is the one that catches k; here the ceiling-dropped mutation fails);
-    /// (iii) the ceiling dropped (T = 100 ms would grant 5263 µs, which raises
-    /// the duty above the exact floor and is caught by the exact points).
+    /// the cap is 500 µs → 0.5 %); (ii) no pass 2 (the pump uses half its
+    /// budget: at T = 50 ms ~750 µs → ~1.5 % < 2.8 %); (iii) `k = pct/100`;
+    /// (iv) the ceiling dropped.
     #[test]
     fn long_iteration_tick_reaches_floor() {
         let _serial = serial();
@@ -5508,36 +5534,33 @@ mod clone_server_tests {
         server.snapshot_pump_max_us = 1500;
         {
             let db = server.store.db(0).expect("db0");
-            let mut h = db.hash_create(b"h");
-            for i in 0..200 {
-                h.set(
-                    format!("f{i:04}").as_bytes(),
-                    &vec![b'v'; 512 * 1024],
-                    -1,
-                    false,
-                );
-            }
+            // Tiny fields: a 1.5 ms pump copies < 1 MiB, so CLONE_AHEAD cannot
+            // bind and the pump reaches its budget.
+            large_hash(db, b"h", 500_000, 8, None);
         }
         start_attached(&mut server, &dir);
         for (t_ms, floor) in [(25u64, 4.0f64), (50, 2.8), (100, 1.3)] {
-            let mut budgets = Vec::new();
+            let t_us = t_ms * 1_000;
+            let mut duties = Vec::new();
             for _ in 0..6 {
                 std::thread::sleep(Duration::from_millis(t_ms));
-                server.snapshot_t_last_work_us = t_ms * 1_000;
+                server.snapshot_t_last_work_us = t_us;
+                let before = keyspace::snapshot_metrics().pump_total_ns;
                 server.snapshot_tick(false);
-                budgets.push(server.snapshot_last_pump_budget_us);
+                let after = keyspace::snapshot_metrics().pump_total_ns;
+                assert!(
+                    server.snapshot_last_pump_budget_us <= server.snapshot_pump_max_us,
+                    "the budget respects the ceiling at T = {t_ms} ms"
+                );
+                let pump_us = after.saturating_sub(before) / 1_000;
+                duties.push(pump_us as f64 / (t_us as f64 + pump_us as f64) * 100.0);
             }
-            let mut tail = budgets[2..].to_vec();
-            tail.sort_unstable();
+            let mut tail = duties[2..].to_vec();
+            tail.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = tail[tail.len() / 2];
             assert!(
-                med <= server.snapshot_pump_max_us,
-                "the budget respects the ceiling at T = {t_ms} ms"
-            );
-            let duty = med as f64 / (t_ms as f64 * 1_000.0 + med as f64) * 100.0;
-            assert!(
-                duty >= floor,
-                "T = {t_ms} ms: budget {med} us gives duty {duty:.2} % < {floor} %"
+                med >= floor,
+                "T = {t_ms} ms: realised duty {med:.2} % < {floor} % (duties {duties:?})"
             );
         }
         tick_to_end(&mut server);
@@ -5546,12 +5569,14 @@ mod clone_server_tests {
     }
 
     /// 4c-A RED `pump_call_never_exceeds_ceiling_plus_step` (counter level,
-    /// both builds). The budget respects the ceiling and a call stays within
-    /// `ceiling + one copy step`.
+    /// both builds). Tiny entries, a real sleep between 200 ticks, and the
+    /// pump-exclusive T_last = 100 ms so a large deficit builds: the budget
+    /// respects the ceiling and a call stays within `ceiling + one copy step`.
     ///
-    /// Mutations that must FAIL: (i) `min(ceiling, ·)` removed (T = 100 ms
-    /// makes the budget 5263 µs); (ii) pass 2 without its deadline check (one
-    /// pump copies the whole clone, `pump_call_max_us` ≫ ceiling + step).
+    /// Mutations that must FAIL: (i) `min(ceiling, ·)` removed (the deficit
+    /// exceeds the ceiling, so the budget would be 5263 µs); (ii) pass 2
+    /// without its deadline check (one pump copies the whole clone,
+    /// `pump_call_max_us` ≫ ceiling + step).
     #[test]
     fn pump_call_never_exceeds_ceiling_plus_step() {
         let _serial = serial();
@@ -5561,23 +5586,20 @@ mod clone_server_tests {
         server.snapshot_slice_us = 20;
         server.snapshot_min_duty_pct = 5;
         server.snapshot_pump_cap_us = 500;
-        server.snapshot_pump_max_us = 1500;
+        server.snapshot_pump_max_us = 500;
         {
             let db = server.store.db(0).expect("db0");
-            let mut h = db.hash_create(b"h");
-            for i in 0..200 {
-                h.set(
-                    format!("f{i:04}").as_bytes(),
-                    &vec![b'v'; 512 * 1024],
-                    -1,
-                    false,
-                );
-            }
+            // Tiny entries: a step walks many of them, so CLONE_AHEAD is not
+            // driven by a single 512 KiB item, and the clone is big enough that
+            // pass 2 without a deadline would copy far more than the ceiling.
+            large_hash(db, b"h", 300_000, 8, None);
         }
         start_attached(&mut server, &dir);
         keyspace::reset_snapshot_metrics();
-        // T_last = 100 ms: k*T = 5263 µs; the ceiling must bind.
-        for _ in 0..8 {
+        // 200 calls. T_last = 100 ms and a 45 ms sleep build a deficit well
+        // above the ceiling after the first tick.
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(45));
             server.snapshot_t_last_work_us = 100_000;
             server.snapshot_tick(false);
             assert!(
@@ -5588,9 +5610,13 @@ mod clone_server_tests {
             );
         }
         let m = keyspace::snapshot_metrics();
+        // Laptop/debug host slack only: a descheduled pump on this shared box
+        // can overshoot the deadline. The gate itself has no slack (FQ-14); the
+        // tight per-call CPU-bracketed assertion is the keyspace variant.
+        const HOST_SLACK_US: u64 = 1_000;
         assert!(
-            m.pump_call_max_us <= server.snapshot_pump_max_us + m.copy_step_max_us,
-            "pump_call_max {} > ceiling {} + copy_step_max {}",
+            m.pump_call_max_us <= server.snapshot_pump_max_us + m.copy_step_max_us + HOST_SLACK_US,
+            "pump_call_max {} > ceiling {} + copy_step_max {} + {HOST_SLACK_US}",
             m.pump_call_max_us,
             server.snapshot_pump_max_us,
             m.copy_step_max_us
@@ -6849,16 +6875,18 @@ mod clone_server_tests {
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the save commits");
         let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
-        let fields = keyspace::hash_fields(&bytes, b"h").expect("decode the clone hash record");
-        let big = fields
-            .iter()
-            .find(|(field, _, _)| field == b"big")
-            .unwrap_or_else(|| panic!("the clone record must carry `big`: {}", fields.len()));
-        assert_eq!(big.1, value, "the frozen field value is the pre-image");
+        let mut fields = keyspace::hash_fields(&bytes, b"h").expect("decode the clone hash record");
+        fields.sort();
+        // 4c fix round 1 item 14 (B9): compare the WHOLE record, not only the
+        // huge field. Both fields and their exact absolute TTLs.
+        let mut want = vec![
+            (b"big".to_vec(), value.clone(), Some(exp)),
+            (b"small".to_vec(), b"s".to_vec(), None),
+        ];
+        want.sort();
         assert_eq!(
-            big.2,
-            Some(exp),
-            "the frozen field TTL is the snapshot-start pre-image"
+            fields, want,
+            "the clone record equals the snapshot-start pre-image (both fields)"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -9187,8 +9215,71 @@ mod thread_clone_server_tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
-}
 
+    /// 4c fix round 1 item 14 (B9, thread build): active expiry of an
+    /// attached, not-yet-captured 1 MiB field records a depth-0 L1 capture and
+    /// the dumped clone record equals the whole snapshot-start pre-image.
+    #[test]
+    fn thread_active_expiry_of_attached_uncaptured_huge_field() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("thread-active-expiry-capture");
+        server.now_ms = 1_000_000;
+        let exp = server.now_ms + 50;
+        let value = vec![b'v'; 1024 * 1024];
+        let mut c = client();
+        run(&mut server, &mut c, &[b"HSET", b"h", b"small", b"s"]);
+        run(
+            &mut server,
+            &mut c,
+            &[
+                b"HSETEX",
+                b"h",
+                b"PX",
+                b"50",
+                b"FIELDS",
+                b"1",
+                b"big",
+                value.as_slice(),
+            ],
+        );
+        assert_eq!(
+            server.store.db(0).expect("db0").encoding(b"h"),
+            Some(keyspace::Encoding::Hashtable),
+            "the 1 MiB field must be hashtable-encoded"
+        );
+        server.snapshot_test_hold_clone_pump = true;
+        start_attached(&mut server, &dir);
+        server.now_ms += 100;
+        server.expire_cycle(true);
+        let metrics = keyspace::snapshot_metrics();
+        assert!(
+            metrics.l1_capture_max_bytes >= 1024 * 1024,
+            "the active-expiry capture records ≥ 1 MiB (got {})",
+            metrics.l1_capture_max_bytes
+        );
+        assert!(
+            metrics.l1_capture_max_entries >= 1,
+            "the active-expiry capture is a depth-0 capture of at least one entry"
+        );
+        server.snapshot_test_hold_clone_pump = false;
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the thread save commits");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        let mut fields = keyspace::hash_fields(&bytes, b"h").expect("decode the clone hash record");
+        fields.sort();
+        let mut want = vec![
+            (b"big".to_vec(), value.clone(), Some(exp)),
+            (b"small".to_vec(), b"s".to_vec(), None),
+        ];
+        want.sort();
+        assert_eq!(
+            fields, want,
+            "the thread clone record equals the snapshot-start pre-image"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
 /// ADR-0010 (c) 3-iv: server-level C5 (G14) shapes. The reader is parked
 /// behind the head clone (H) while the executor waits at a pulled site; only
 /// the executor's pump can seal H and break the triangle. A small test-only

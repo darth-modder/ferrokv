@@ -657,6 +657,17 @@ impl Server {
                 }
             }
         }
+        // ADR-0010 (c) 4c-B B6 fix round 1: validate the gate-negative hook
+        // combination BEFORE any derived state is applied, so a refused SET
+        // cannot leave `snapshot_pump_max_us`, the hash limits or any other
+        // derived field holding the new values.
+        #[cfg(feature = "gate-negative-hooks")]
+        if let Err((name, message)) = self.validate_gate_negative_config() {
+            for (name, value) in backup {
+                self.config.insert(name, value);
+            }
+            return Self::config_set_failed(name, Some(message));
+        }
         // Apply functions: hz is clamped to [1, 500] (config.c:updateHZ).
         if let Some(hz) = self.config.get(b"hz".as_slice()).and_then(|v| i64v(v)) {
             self.config

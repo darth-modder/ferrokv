@@ -170,6 +170,7 @@ static SN_COPY_STEP_MAX_UNPREEMPTED_US: AtomicU64 = AtomicU64::new(0);
 /// Fold a pump call's largest step into the unpreempted maximum. Pure so it
 /// can be unit-tested; a call that was involuntarily switched out
 /// (`nivcsw_delta != 0`) contributes nothing (ADR-0010 (c) 4c-B B5).
+#[cfg(any(test, all(target_os = "linux", not(miri), target_pointer_width = "64")))]
 fn fold_unpreempted(prev: u64, call_max_us: u64, nivcsw_delta: u64) -> u64 {
     if nivcsw_delta == 0 {
         prev.max(call_max_us)
@@ -182,7 +183,7 @@ fn fold_unpreempted(prev: u64, call_max_us: u64, nivcsw_delta: u64) -> u64 {
 /// `encodings` crate has no `libc` dependency, so the two syscall structs are
 /// declared here and their layout is cross-checked against `libc` in the
 /// keyspace tests.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
 #[doc(hidden)]
 pub mod preempt {
     #[repr(C)]
@@ -221,21 +222,25 @@ pub mod preempt {
     }
 
     /// The calling thread's CPU time in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`).
-    pub fn thread_cpu_ns() -> u64 {
+    /// `None` on any syscall failure (the caller then skips the latch/fold).
+    pub fn thread_cpu_ns() -> Option<u64> {
         let mut ts = Timespec::default();
         // SAFETY: `ts` points at a writable `Timespec`; on success the kernel
         // fills it. On failure the value is ignored.
         let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
         if rc != 0 {
-            return 0;
+            return None;
         }
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
+        Some(
+            (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64),
+        )
     }
 
-    /// The calling thread's `(ru_nvcsw, ru_nivcsw)`.
-    pub fn thread_switch_counts() -> (u64, u64) {
+    /// The calling thread's `(ru_nvcsw, ru_nivcsw)`. `None` on any syscall
+    /// failure (the caller then skips the latch/fold).
+    pub fn thread_switch_counts() -> Option<(u64, u64)> {
         let mut ru = Rusage {
             ru_utime: Timeval::default(),
             ru_stime: Timeval::default(),
@@ -245,13 +250,13 @@ pub mod preempt {
         // fills it. On failure the counts are ignored.
         let rc = unsafe { getrusage(RUSAGE_THREAD, &mut ru) };
         if rc != 0 {
-            return (0, 0);
+            return None;
         }
-        (ru.longs[N_VCSW] as u64, ru.longs[N_IVCSW] as u64)
+        Some((ru.longs[N_VCSW] as u64, ru.longs[N_IVCSW] as u64))
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
 thread_local! {
     /// Largest copy step in the current pump call (µs).
     static CALL_STEP_MAX_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -261,34 +266,41 @@ thread_local! {
 
 /// The latch bracket around one `pump` call (ADR-0010 (c) 4c-B B5). Constructed
 /// only when the owner has an open clone, so the no-save cost is zero.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
 struct PreemptBracket {
     wall0: Instant,
-    cpu0_ns: u64,
-    nvcsw0: u64,
-    nivcsw0: u64,
+    cpu0_ns: Option<u64>,
+    switch0: Option<(u64, u64)>,
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
 impl PreemptBracket {
     fn start() -> Self {
         let _ = CALL_STEP_MAX_US.try_with(|c| c.set(0));
         let _ = CALL_SET_MAX.try_with(|c| c.set(false));
-        let (nvcsw0, nivcsw0) = preempt::thread_switch_counts();
         PreemptBracket {
             wall0: Instant::now(),
             cpu0_ns: preempt::thread_cpu_ns(),
-            nvcsw0,
-            nivcsw0,
+            switch0: preempt::thread_switch_counts(),
         }
     }
 
     fn finish(self) {
+        // ADR-0010 (c) 4c-B fix round 1: on any syscall failure skip the latch
+        // and the fold, so a failed read cannot fabricate a VOID (a zero CPU
+        // delta would make `wall - cpu` look like off-CPU time).
+        let (Some(cpu0), Some((nvcsw0, nivcsw0))) = (self.cpu0_ns, self.switch0) else {
+            return;
+        };
+        let (Some(cpu1), Some((nvcsw1, nivcsw1))) =
+            (preempt::thread_cpu_ns(), preempt::thread_switch_counts())
+        else {
+            return;
+        };
         let wall_us = u64::try_from(self.wall0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let cpu_us = preempt::thread_cpu_ns().saturating_sub(self.cpu0_ns) / 1_000;
-        let (nvcsw1, nivcsw1) = preempt::thread_switch_counts();
-        let d_nvcsw = nvcsw1.saturating_sub(self.nvcsw0);
-        let d_nivcsw = nivcsw1.saturating_sub(self.nivcsw0);
+        let cpu_us = cpu1.saturating_sub(cpu0) / 1_000;
+        let d_nvcsw = nvcsw1.saturating_sub(nvcsw0);
+        let d_nivcsw = nivcsw1.saturating_sub(nivcsw0);
         let call_max = CALL_STEP_MAX_US.with(|c| c.get());
         // Latch the four deltas of the call that set the run's copy-step max.
         if CALL_SET_MAX.with(|c| c.get()) {
@@ -642,14 +654,14 @@ fn record_copy_step(elapsed: Duration) {
     // ADR-0010 (c) 4c-B B5: the call that raises the run max is the one whose
     // wall/CPU/switch deltas the latch records. This is production code in
     // `record_copy_step`, not a `cfg(test)` hook in `CopyStepTimer` (F7).
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     {
         if us > prev {
             let _ = CALL_SET_MAX.try_with(|c| c.set(true));
         }
         let _ = CALL_STEP_MAX_US.try_with(|c| c.set(c.get().max(us)));
     }
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    #[cfg(not(all(target_os = "linux", not(miri), target_pointer_width = "64")))]
     let _ = prev;
 }
 
@@ -764,8 +776,17 @@ fn run_bytes_for(run: RunId) -> Arc<AtomicUsize> {
 
 /// Drop the map entry once no open clone of `run` remains. Callers must hold
 /// no `RUN_BYTES` lock (only the registry borrow).
+///
+/// 4c fix round 1: O(1) via `open_by_run`, never a `by_table` scan. The old
+/// `by_table.values().any(..)` walked every open clone on each seal (~100 µs at
+/// 16 000 clones) and violated `cells.G10.pump_tail` ("never O(open)").
 fn run_release_if_drained(reg: &Registry, run: RunId) {
-    if !reg.by_table.values().any(|st| st.run == run) {
+    // The test hook records how many `by_table` entries this path examined.
+    // The O(1) implementation examines none; the RED mutation (a restored
+    // `by_table` scan) reports `by_table.len()` and the acceptance test fails.
+    #[cfg(test)]
+    tests::test_run_release_scans_add(0);
+    if !reg.open_by_run.contains_key(&run) {
         RUN_BYTES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1206,9 +1227,14 @@ pub(crate) unsafe fn free_table_inline(job: TableFree) {
 // Inbox and items (§2.1, §2.6)
 // ---------------------------------------------------------------------------------------
 
-/// Bytes threshold at which a `touch` seals `pending` into an item (M3), and
-/// the pump-flush rule: every pump moves every open clone's `pending` into
-/// its own inbox.
+/// Bytes threshold at which a `touch` seals `pending` into an item (M3). The
+/// append loops (`touch_slot`, `copy_slot_at`, `continue_after`) also flush at
+/// this threshold (FQ-2(a)), so at every instant `pending.len()` is
+/// `< PENDING_ITEM_MAX + PARTIAL_MIN_LEN`: before an append it is below the
+/// threshold, the appended entry is below `PARTIAL_MIN_LEN`, and everything
+/// else is a partial or its own item. A pump flushes the `pending` of every
+/// clone touched, stepped, retired or adopted since the owner's last pump
+/// (M6's meaning; 4c, Fable 2026-11-27), not every open clone.
 pub(crate) const PENDING_ITEM_MAX: usize = 64 * 1024;
 
 /// Inbox size at which the pump stops copying the head clone (CLONE_AHEAD).
@@ -1798,6 +1824,8 @@ impl CloneState {
 /// borrows, so it can be called while `st` is borrowed out of `by_table`.
 ///
 /// Call sites are exhaustive:
+/// 0. `attach_impl`, when `remaining == 0` (an empty table is already complete,
+///    so D3 requires it dirty at attach; the pump's next pass seals it);
 /// 1. [`touch_cold`], after [`touch_slot`] returns;
 /// 2. [`pump`]'s head passes, before a head copy step;
 /// 3. [`pump`]'s pinned pass, before each reclaim step;
@@ -1807,6 +1835,30 @@ fn mark_dirty(dirty: &mut Vec<usize>, st: &mut CloneState, key: usize) {
     if !st.dirty {
         st.dirty = true;
         dirty.push(key);
+    }
+}
+
+/// Bounded debug check of D1-D3 at pump exit (4c fix round 1, item 4). Only
+/// runs on small registries so a 16k-clone gate build does not pay O(n·d).
+#[cfg(debug_assertions)]
+fn debug_check_dirty_invariants(reg: &Registry) {
+    // D1's membership test is O(dirty); bound the total work.
+    if reg.by_table.len() > 1024 || reg.dirty.len() > 1024 {
+        return;
+    }
+    for (key, st) in reg.by_table.iter() {
+        if st.dirty {
+            debug_assert!(
+                reg.dirty.contains(key),
+                "D1: dirty clone {key} is not in Registry::dirty"
+            );
+        }
+        if st.pending_n > 0 {
+            debug_assert!(st.dirty, "D2: clone {key} with pending is not dirty");
+        }
+        if st.is_complete() {
+            debug_assert!(st.dirty, "D3: complete clone {key} is not dirty");
+        }
     }
 }
 
@@ -2617,6 +2669,12 @@ unsafe fn attach_impl(
         // nor flushable (`pending` empty), so it is not dirty at attach. An
         // empty table (no live buckets, `remaining == 0`) is already complete,
         // so D3 requires it to be dirty at attach; the pump then seals it.
+        // This is the only way a clone can be complete at attach: an attach
+        // block with a live bucket array always has `remaining > 0`.
+        debug_assert!(
+            remaining > 0 || blocks.iter().all(Option::is_none),
+            "attach of an empty attach block with a live bucket array"
+        );
         let empty_attach = remaining == 0;
         let inbox = Arc::new(CloneInbox::new(
             head,
@@ -2920,6 +2978,10 @@ impl CloneState {
     /// through `Charge` (§2.4). At most one partial is ever open (N1).
     fn open_partial(&mut self, slot: (usize, usize), depth: usize, pos: usize, total: usize) {
         debug_assert!(self.partial.is_none());
+        #[cfg(test)]
+        if total < PARTIAL_MIN_LEN {
+            tests::test_cover_small_partial_open();
+        }
         let mut buf = Vec::new();
         buf.reserve_exact(total);
         // M5: charge the allocated capacity (reserve_exact may round up).
@@ -3023,8 +3085,10 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 #[cfg(test)]
                 tests::test_cover_touch_resume();
                 // Coordinates are stable while the bit is 0 (I1): the first
-                // entry at or after `from` IS the partial entry.
-                debug_assert_eq!((d, p), (fd, fp));
+                // entry at or after `from` IS the partial entry. A hard check
+                // (4c fix round 1 item 9): a mismatch would splice two entries
+                // into one record, which no build may do.
+                assert_eq!((d, p), (fd, fp));
                 let part = st.partial.as_mut().unwrap();
                 let total = item_len(e, wx);
                 let before = part.buf.len();
@@ -3217,7 +3281,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
     let t0 = Instant::now();
     // ADR-0010 (c) 4c-B B5: the preemption latch reads sit inside the pump's
     // measured window so their cost is charged honestly to pump time (FQ-7).
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     let bracket = had_clone.then(PreemptBracket::start);
     // Count tick calls only when a clone was already open at entry: a tick
     // that seals its last clone still counts, but a tick with nothing to pump
@@ -3276,6 +3340,8 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
         // FURTHER pinned clone checks the deadline first, so a pump with many
         // pinned clones does not take one root step per clone after the
         // deadline (G10 "no pump step exceeds 2 ms").
+        #[cfg(test)]
+        let reclaim_t0 = Instant::now();
         let mut pinned_seen = false;
         for &(_, key) in pinned.iter() {
             tail_lookups += 1;
@@ -3296,6 +3362,8 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
             unsafe { reclaim_step(st, deadline, &mut jobs, &mut sleep_once) };
             pinned_seen = true;
         }
+        #[cfg(test)]
+        tests::test_reclaim_ns(reclaim_t0.elapsed());
         // Pass 2 (O1): the remainder returns to the head, under CLONE_AHEAD,
         // iff the deadline has not passed and pass 1 ended Deadline or Yielded.
         if let (Some(head_key), Some(end1)) = (head_key, end1)
@@ -3363,6 +3431,10 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
             }
             reg.remove_from_open(&mut sealed);
         }
+        // 4c fix round 1 item 4: a bounded D1-D3 check at pump exit, so a
+        // future missed marking site is caught.
+        #[cfg(debug_assertions)]
+        debug_check_dirty_invariants(reg);
     });
     // Borrow rule (L6): the collected frees/bio handoffs run after the
     // registry borrow is dropped.
@@ -3371,7 +3443,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
     }
     // ADR-0010 (c) 4c-B B5: finish the preemption bracket before `elapsed`, so
     // its reads are charged to the pump call.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     if let Some(b) = bracket {
         b.finish();
     }
@@ -3626,6 +3698,27 @@ unsafe fn continue_after(
 fn maybe_delay_copy_step(sleep_once: &mut Option<(bool, u64)>) {
     if let Some((spin, us)) = sleep_once.take() {
         if spin {
+            // ADR-0010 (c) 4c-B fix round 1: spin on the thread's own CPU time
+            // (`CLOCK_THREAD_CPUTIME_ID`), so an on-CPU busy spin cannot be
+            // voided by an off-CPU preemption inside the window (gate-spec
+            // v8.4 `cells.G10.negative_proof`: it must FAIL, never VOID). On
+            // non-Linux (no thread CPU clock) keep the wall spin; the
+            // `thread_preempt` claim is Linux-only.
+            #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
+            {
+                if let Some(c0) = preempt::thread_cpu_ns() {
+                    let target_ns = us.saturating_mul(1_000);
+                    loop {
+                        match preempt::thread_cpu_ns() {
+                            Some(t) if t.saturating_sub(c0) >= target_ns => return,
+                            Some(_) => std::hint::spin_loop(),
+                            // A failed read falls through to the wall spin
+                            // below so the delay still terminates.
+                            None => break,
+                        }
+                    }
+                }
+            }
             let t = Instant::now();
             while t.elapsed() < Duration::from_micros(us) {
                 std::hint::spin_loop();
@@ -4019,8 +4112,8 @@ unsafe fn reclaim_step_inner(
 
 /// Seal one clone: flush, mark sealed, clear the marker, drop the state.
 /// Returns the run when a clone was sealed (the caller releases the map
-/// entry). Does NOT touch `open`: batch callers rebuild it once via
-/// `sync_open` (N6).
+/// entry). Does NOT touch `open`: callers rebuild it once via
+/// `remove_from_open` (the pump batch and `seal_locked`), O1.
 fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<(RunId, Option<BioJob>)> {
     let mut st = reg.by_table.remove(&key)?;
     // P1: a sealed pinned clone leaves the reclaim set. `dirty` is never edited
@@ -4091,7 +4184,9 @@ fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<(RunId, Option<BioJ
 fn seal_locked(reg: &mut Registry, key: usize) -> Option<BioJob> {
     let (run, job) = seal_one_locked(reg, key)?;
     run_release_if_drained(reg, run);
-    reg.sync_open();
+    // 4c fix round 1: use the same O(sealed) removal as the pump batch, not
+    // the O(open) `sync_open` (which is now abort-only).
+    reg.remove_from_open(&mut [key]);
     job
 }
 
@@ -6378,6 +6473,9 @@ mod tests {
         pub adopts: usize,
         /// 1d-ii M-c: reclaim resumed an already-open partial.
         pub reclaim_partial_advances: usize,
+        /// 4c fix round 1 item 8: partials opened on an entry below
+        /// `PARTIAL_MIN_LEN` (the check-before shape). Cumulative over the run.
+        pub small_partial_opens: usize,
         pub cases: usize,
         pub cases_with_touch_resume: usize,
         pub cases_with_completion: usize,
@@ -6393,6 +6491,7 @@ mod tests {
                 completions: 0,
                 adopts: 0,
                 reclaim_partial_advances: 0,
+                small_partial_opens: 0,
                 cases: 0,
                 cases_with_touch_resume: 0,
                 cases_with_completion: 0,
@@ -6433,6 +6532,17 @@ mod tests {
         PARTIAL_COVERAGE.with(|c| {
             let mut v = c.get();
             v.reclaim_partial_advances += 1;
+            c.set(v);
+        });
+    }
+
+    /// 4c fix round 1 item 8: a partial opened on an entry below
+    /// `PARTIAL_MIN_LEN` (only reachable through the check-before).
+    #[cfg(test)]
+    pub(super) fn test_cover_small_partial_open() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.small_partial_opens += 1;
             c.set(v);
         });
     }
@@ -6505,6 +6615,22 @@ mod tests {
         RECLAIM_STEPS.with(|c| c.get())
     }
 
+    // 4c fix round 1 (A7) probe: wall time of the pump's pinned reclaim pass.
+    #[cfg(test)]
+    thread_local! {
+        static RECLAIM_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_reclaim_ns(d: Duration) {
+        RECLAIM_NS.with(|c| c.set(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_ns_take() -> u64 {
+        RECLAIM_NS.with(|c| c.replace(0))
+    }
+
     // 4c-A pump-tail probe: `(by_table lookups in steps 2 and 4, tail wall
     // time)` for the last pump call. `take` clears it so a test sees exactly
     // the call it drove.
@@ -6522,6 +6648,29 @@ mod tests {
     #[cfg(test)]
     pub(crate) fn test_pump_tail_take() -> Option<(usize, Duration)> {
         PUMP_TAIL.with(|c| c.take())
+    }
+
+    // 4c fix round 1 item 3 probe: `by_table` entries examined by
+    // `run_release_if_drained` since the last reset. The O(1) fix examines 0;
+    // a restored O(open) scan examines `by_table.len()` per seal.
+    #[cfg(test)]
+    thread_local! {
+        static RUN_RELEASE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_run_release_scans_add(n: usize) {
+        RUN_RELEASE_SCANS.with(|c| c.set(c.get() + n));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_run_release_scans_reset() {
+        RUN_RELEASE_SCANS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_run_release_scans() -> usize {
+        RUN_RELEASE_SCANS.with(|c| c.get())
     }
 
     // 4c-B FQ-2(a) probe: the high-water `pending.len()` since the last reset.
@@ -6564,14 +6713,16 @@ mod tests {
         STEP_BYTES.with(|v| v.borrow_mut().clear());
     }
 
-    /// `(steps, total copied bytes, largest step)` since the last reset.
+    /// `(copy steps that copied bytes, total copied bytes, largest step)` since
+    /// the last reset. Zero-byte steps (`Drained`, `Yielded`) are not copy
+    /// steps and are excluded from the count (4c fix round 1 item 9).
     #[cfg(test)]
     pub(crate) fn test_step_bytes_stats() -> (usize, usize, usize) {
         STEP_BYTES.with(|v| {
             let v = v.borrow();
             (
-                v.len(),
-                v.iter().sum(),
+                v.iter().filter(|&&b| b > 0).count(),
+                v.iter().copied().sum(),
                 v.iter().copied().max().unwrap_or(0),
             )
         })
@@ -6772,6 +6923,18 @@ mod tests {
                 .by_table
                 .get(&(ht as usize))
                 .map(|st| (st.pinned, st.reclaim))
+        })
+    }
+
+    /// Bytes queued in the open clone's inbox (4c fix round 1 A8 hook: proves
+    /// which pinned clone a reclaim step actually stepped).
+    #[cfg(test)]
+    pub(crate) fn test_inbox_queued(ht: *mut Hashtable) -> usize {
+        super::VIEWS.with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(ht as usize))
+                .map_or(0, |st| st.inbox.queued_bytes())
         })
     }
 
@@ -7144,7 +7307,10 @@ mod tests {
             let h = field_for_root(ht, 0, "own-h");
             let s2 = field_for_root(ht, 0, "own-s2");
             let v1 = b"small-one".to_vec();
-            let huge = bigval(0x81, 1024 * 1024);
+            // Miri scales the 1 MiB entry to 256 KiB (still ≥ PARTIAL_MIN_LEN,
+            // so it stays a touch-captured own item).
+            let huge_len = if cfg!(miri) { 256 * 1024 } else { 1024 * 1024 };
+            let huge = bigval(0x81, huge_len);
             let v2 = b"small-two".to_vec();
             raw_h_set(ht, &s1, &v1);
             raw_h_set(ht, &h, &huge);
@@ -7176,7 +7342,7 @@ mod tests {
             let huge_items: Vec<(usize, u32, usize)> = items
                 .iter()
                 .copied()
-                .filter(|(len, n, _)| *n == 1 && *len >= 1024 * 1024)
+                .filter(|(len, n, _)| *n == 1 && *len >= huge.len())
                 .collect();
             assert_eq!(
                 huge_items.len(),
@@ -7735,8 +7901,9 @@ mod tests {
             frozen.push((huge.clone(), bigval(0xF3, 300 * 1024)));
             frozen.push((after.clone(), b"v".to_vec()));
             hashtable_set_resize_policy(ResizePolicy::Allow);
+            let expand_to = if cfg!(miri) { 1024 } else { 65536 };
             if !is_rehashing(ht) {
-                assert!(hashtable_expand(ht, 65536), "expand must start");
+                assert!(hashtable_expand(ht, expand_to), "expand must start");
             }
             for i in 0..10u64 {
                 let f = format!("g{i:05}");
@@ -7821,10 +7988,12 @@ mod tests {
                 .collect();
             frozen.push((huge.clone(), bigval(0xF0, 300 * 1024)));
             // Fresh expand + a few steps: the attach lands mid-rehash with a
-            // low `start`, far below the huge root.
+            // low `start`, far below the huge root. Miri scales the expand so
+            // the drain is not tens of thousands of interpreter steps.
             hashtable_set_resize_policy(ResizePolicy::Allow);
+            let expand_to = if cfg!(miri) { 1024 } else { 65536 };
             if !is_rehashing(ht) {
-                assert!(hashtable_expand(ht, 65536), "expand must start");
+                assert!(hashtable_expand(ht, expand_to), "expand must start");
             }
             for i in 0..10u64 {
                 let f = format!("g{i:05}");
@@ -8144,7 +8313,9 @@ mod tests {
     fn chain_step_bytes_bounded() {
         unsafe {
             let (n, vlen) = if cfg!(miri) {
-                (6usize, 10 * 1024)
+                // > 65 535 B total so removing check-before copies the whole
+                // chain in one step and exceeds STEP_BYTES_BOUND.
+                (8usize, 10 * 1024)
             } else {
                 (70usize, 60 * 1024)
             };
@@ -8172,7 +8343,7 @@ mod tests {
                 max <= super::STEP_BYTES_BOUND,
                 "every copy step must copy ≤ STEP_BYTES_BOUND bytes (got {max})"
             );
-            let want_steps = if cfg!(miri) { 3 } else { 35 };
+            let want_steps = if cfg!(miri) { 2 } else { 35 };
             assert!(
                 steps >= want_steps,
                 "the chain must span ≥ {want_steps} copy steps (got {steps})"
@@ -8193,7 +8364,9 @@ mod tests {
     fn chain_after_partial_step_bytes_bounded() {
         unsafe {
             let (huge, small, m) = if cfg!(miri) {
-                (80 * 1024usize, 10 * 1024usize, 3usize)
+                // ≥ 7 × 10 KiB after the huge, so a missing `wrote` in
+                // `continue_after` copies > 65 535 B in one step.
+                (80 * 1024usize, 10 * 1024usize, 7usize)
             } else {
                 (300 * 1024usize, 60 * 1024usize, 4usize)
             };
@@ -8226,13 +8399,134 @@ mod tests {
                 max <= super::STEP_BYTES_BOUND,
                 "every copy step must copy ≤ STEP_BYTES_BOUND bytes (got {max})"
             );
-            let want_steps = if cfg!(miri) { 3 } else { 4 };
+            let want_steps = if cfg!(miri) { 4 } else { 4 };
             assert!(
                 steps >= want_steps,
                 "the partial chain must span ≥ {want_steps} copy steps (got {steps})"
             );
             assert!(inbox.is_sealed());
             hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// 4c fix round 1 item 8: build a single-root chain `a, b` where the
+    /// check-before opens a partial on the sub-64 KiB `b` (shape (i)). Returns
+    /// `(table, a, va, b, vb)`; the caller owns the table.
+    unsafe fn small_partial_chain() -> (*mut Hashtable, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        unsafe {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    hashtable_set_resize_policy(ResizePolicy::Allow);
+                }
+            }
+            hashtable_set_resize_policy(ResizePolicy::Forbid);
+            let _g = Guard;
+            let ty = shared_h_type();
+            let ht = hashtable_create(ty);
+            assert!(hashtable_expand(ht, 16), "presize");
+            settle_rehash_h(ht);
+            raw_h_set(ht, b"probe", b"p");
+            let a = field_for_root(ht, 0, "small-a");
+            let b = field_for_root(ht, 0, "small-b");
+            // Native: 40 + 40 KiB crosses the 64 KiB step bound after `a`.
+            // Miri: 10 + 40 KiB crosses the 16 KiB check-before bound.
+            let (la, lb) = if cfg!(miri) {
+                (10 * 1024, 40 * 1024)
+            } else {
+                (40 * 1024, 40 * 1024)
+            };
+            let va = bigval(0x71, la);
+            let vb = bigval(0x72, lb);
+            raw_h_set(ht, &a, &va);
+            raw_h_set(ht, &b, &vb);
+            (ht, a, va, b, vb)
+        }
+    }
+
+    /// 4c fix round 1 item 8: `partial_small_entry_touch_resume`. A same-slot
+    /// touch completes the off-0 partial opened on a sub-64 KiB entry; the
+    /// record is byte-exact and the charges are balanced.
+    #[test]
+    fn partial_small_entry_touch_resume() {
+        unsafe {
+            let (ht, a, va, b, vb) = small_partial_chain();
+            let pb = test_entry_pos(ht, &b).unwrap();
+            let frozen = vec![
+                (b"probe".to_vec(), b"p".to_vec()),
+                (a, va),
+                (b.clone(), vb.clone()),
+            ];
+            let inbox = attach_ht(ht, false);
+            pump(Instant::now());
+            let part = test_partial(ht).expect("check-before must open a small partial");
+            assert_eq!((part.1, part.2), (pb.2, pb.3), "partial on `b`");
+            assert_eq!(part.3, 0, "the check-before opens at off 0");
+            let new_b = bigval(0x73, vb.len());
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &b, &new_b, EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None, "the touch resumes and completes");
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&b);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(
+                    entry::entry_get_value_bytes(found as *const Entry).to_vec(),
+                    new_b
+                );
+            });
+            hashtable_release(ht);
+        }
+    }
+
+    /// 4c fix round 1 item 8: `partial_small_entry_reclaim`. Adopt the table
+    /// with the small-entry partial open; the reclaim walk resumes it. Under
+    /// Miri the partial is advanced first so its shape is (ii) (`off > 0` on
+    /// an entry below `PARTIAL_MIN_LEN`).
+    #[test]
+    fn partial_small_entry_reclaim() {
+        unsafe {
+            let (ht, a, va, b, vb) = small_partial_chain();
+            let frozen = vec![(b"probe".to_vec(), b"p".to_vec()), (a, va), (b, vb)];
+            let inbox = attach_ht(ht, false);
+            pump(Instant::now());
+            assert!(test_partial(ht).is_some(), "a small partial is open");
+            if cfg!(miri) {
+                pump(Instant::now());
+                assert!(
+                    test_partial(ht).is_some_and(|p| p.3 > 0),
+                    "shape (ii): off > 0 on a sub-64 KiB partial"
+                );
+            }
+            // Adopt: the reclaim walk owns the record from here.
+            hashtable_release(ht);
+            // The table is freed at seal, so the live check is empty.
+            drain_and_check(&inbox, &frozen, || {});
+        }
+    }
+
+    /// 4c fix round 1 item 8: `partial_small_entry_abort`. `abort_run` with
+    /// the small-entry partial open drops the buffer and its `Charge`.
+    #[test]
+    fn partial_small_entry_abort() {
+        unsafe {
+            let (ht, _a, _va, _b, _vb) = small_partial_chain();
+            let inbox = attach_ht(ht, false);
+            pump(Instant::now());
+            assert!(test_partial(ht).is_some(), "a small partial is open");
+            if cfg!(miri) {
+                pump(Instant::now());
+                assert!(
+                    test_partial(ht).is_some_and(|p| p.3 > 0),
+                    "shape (ii): off > 0 before the abort"
+                );
+            }
+            abort_all();
+            assert!(inbox.is_aborted(), "the abort drains the inbox");
+            assert_eq!(inbox.run_bytes(), 0, "the partial's charge is discharged");
             hashtable_release(ht);
         }
     }
@@ -8388,6 +8682,60 @@ mod tests {
             assert_eq!(open_count(), 0, "seal reachable on the retired budget");
             assert!(inbox.is_sealed());
             hashtable_release(ht);
+        }
+    }
+
+    /// 4c-A retire-Fold RED (fix round 1, A4): a retire that completes a
+    /// NON-head clone must be sealed by the owner's next pump. The head is a
+    /// large table that cannot drain in the small pump, so the only way B is
+    /// sealed is the site-4 mark in `retire`'s Fold arm. Mutation: drop that
+    /// mark (B stays open).
+    #[test]
+    fn red_retire_fold_marks_nonhead() {
+        unsafe {
+            let owner = new_owner();
+            // Head A: far more work than a 200 µs pump, so it stays open.
+            let mut ty_a = u64_type();
+            let ht_a = new_u64_ht(&raw mut ty_a);
+            for v in 0..100_000u64 {
+                assert!(hashtable_add(ht_a, mk(v)));
+            }
+            let _ia = attach_ht_owner(ht_a, false, owner);
+            // B: a table whose only block is emptied and then retired, which
+            // folds it complete. The retire mark is the only dirty source.
+            let mut ty_b = u64_type();
+            let ht_b = new_u64_ht(&raw mut ty_b);
+            for v in 0..5u64 {
+                assert!(hashtable_add(ht_b, mk(v)));
+            }
+            {
+                let mut tm = TableMut::__mint(ht_b);
+                for v in 0..5u64 {
+                    let (_b, k) = key_of(v);
+                    assert!(hashtable_delete(&mut tm, k));
+                    drop(Box::from_raw(_b));
+                }
+            }
+            settle_rehash(ht_b);
+            let _ib = attach_ht_owner(ht_b, false, owner);
+            assert!(test_remaining(ht_b).unwrap() > 0, "B has a seal budget");
+            super::retire(ht_b, 0);
+            assert_eq!(test_remaining(ht_b), Some(0), "the retire folds B");
+            assert!(test_has_retired(ht_b));
+            // One small pump: A stays open, and the retire mark must seal B.
+            let _ = view_pump(
+                owner,
+                Instant::now() + Duration::from_micros(200),
+                PumpSource::Tick,
+            );
+            assert_eq!(open_count_for(owner), 1, "only head A remains open");
+            assert!(
+                test_remaining(ht_b).is_none(),
+                "the retire-completed non-head clone is sealed (site 4)"
+            );
+            abort_all();
+            hashtable_release(ht_a);
+            hashtable_release(ht_b);
         }
     }
 
@@ -8711,6 +9059,9 @@ mod tests {
             let mut charged = false;
             super::with_registry(|reg| {
                 let st = reg.by_table.get_mut(&(ht as usize)).unwrap();
+                // Site 5: a test that drives raw copy steps marks the clone so
+                // the dirty-set invariants still hold.
+                super::mark_dirty(&mut reg.dirty, st, ht as usize);
                 for _ in 0..64 {
                     let more = !matches!(
                         super::copy_step(
@@ -9119,6 +9470,21 @@ mod tests {
         }
     }
 
+    /// 4c fix round 1 (A9) site-5 helper: drive one raw copy step after
+    /// marking the clone dirty, so a test that pokes clone state still keeps
+    /// D2/D3 (the owner filter on the flush is exercised again).
+    #[cfg(test)]
+    unsafe fn copy_step_marked(ht: *mut Hashtable, deadline: Instant) -> super::CopyOut {
+        unsafe {
+            super::with_registry(|reg| {
+                let key = ht as usize;
+                let st = reg.by_table.get_mut(&key).expect("clone open");
+                super::mark_dirty(&mut reg.dirty, st, key);
+                super::copy_step(st, deadline, &mut None)
+            })
+        }
+    }
+
     /// A hash table with `n` small fields spread over 16 roots, so one copy
     /// step cannot drain (and seal) it.
     unsafe fn small_h_table(ty: *mut HashtableType, n: usize) -> *mut Hashtable {
@@ -9208,10 +9574,7 @@ mod tests {
                 // cursor at (0, 0), making "advanced" indistinguishable from
                 // "untouched". This runs no pump.
                 for ht in [ht_a, ht_b] {
-                    super::with_registry(|reg| {
-                        let st = reg.by_table.get_mut(&(ht as usize)).expect("clone open");
-                        super::copy_step(st, Instant::now(), &mut None);
-                    });
+                    copy_step_marked(ht, Instant::now());
                 }
                 test_reclaim_steps_reset();
                 view_pump(owner_a, Instant::now(), PumpSource::Tick);
@@ -9253,11 +9616,10 @@ mod tests {
                 let ia = attach_ht_owner(ht_a, false, owner_a);
                 let ib = attach_ht_owner(ht_b, false, owner_b);
                 // Fill B's pending buffer through the production copy step,
-                // without running a pump (which would flush it).
-                super::with_registry(|reg| {
-                    let st = reg.by_table.get_mut(&(ht_b as usize)).expect("B open");
-                    super::copy_step(st, Instant::now(), &mut None);
-                });
+                // without running a pump (which would flush it). The helper
+                // marks B dirty (site 5), so the owner filter on the flush is
+                // actually exercised by the pump below.
+                copy_step_marked(ht_b, Instant::now());
                 assert_eq!(ib.queued(), 0, "copy_step leaves items pending");
                 view_pump(owner_a, Instant::now(), PumpSource::Tick);
                 assert!(
@@ -9391,8 +9753,8 @@ mod tests {
     fn snapshot_metrics_record_l1_capture_entries() {
         unsafe {
             let ty = shared_h_type();
-            // Command 1: a chain of 7 entries.
             reset_snapshot_metrics();
+            // Command 1: a chain of 7 entries.
             let ht = single_root_chain(ty, 7, b"x");
             let _i = attach_ht(ht, false);
             l1_command_begin();
@@ -9403,19 +9765,29 @@ mod tests {
                 7,
                 "a command that captures a 7-entry chain records 7"
             );
-            // Command 2: fewer entries. A fresh reset proves the max semantics.
-            reset_snapshot_metrics();
+            // Command 2: fewer entries, NO reset. Max semantics: a store (not
+            // `fetch_max`) would drop the value to 3 (4c fix round 1 item 14).
             let ht2 = single_root_chain(ty, 3, b"x");
             let _i2 = attach_ht(ht2, false);
             l1_command_begin();
             super::touch(ht2, 0, 0);
             l1_command_end();
-            assert_eq!(snapshot_metrics().l1_capture_max_entries, 3);
-            // Nested (EXEC): the outer command sees the sum 2 + 4.
-            reset_snapshot_metrics();
-            let a = single_root_chain(ty, 2, b"x");
+            assert_eq!(
+                snapshot_metrics().l1_capture_max_entries,
+                7,
+                "a smaller command must not lower the max (no reset)"
+            );
+            // Command 3: a larger chain raises the max to 9.
+            let big1 = single_root_chain(ty, 9, b"x");
+            let _b1 = attach_ht(big1, false);
+            l1_command_begin();
+            super::touch(big1, 0, 0);
+            l1_command_end();
+            assert_eq!(snapshot_metrics().l1_capture_max_entries, 9);
+            // Nested (EXEC): the outer command sees the sum 6 + 7 = 13.
+            let a = single_root_chain(ty, 6, b"x");
             let _ai = attach_ht(a, false);
-            let b = single_root_chain(ty, 4, b"x");
+            let b = single_root_chain(ty, 7, b"x");
             let _bi = attach_ht(b, false);
             l1_command_begin();
             super::touch(a, 0, 0);
@@ -9425,21 +9797,20 @@ mod tests {
             l1_command_end();
             assert_eq!(
                 snapshot_metrics().l1_capture_max_entries,
-                6,
+                13,
                 "nested captures sum into the outer command"
             );
             // Depth 0 (active expiry): no command to close, publish per capture.
-            reset_snapshot_metrics();
-            let c = single_root_chain(ty, 5, b"x");
+            let c = single_root_chain(ty, 15, b"x");
             let _ci = attach_ht(c, false);
             super::touch(c, 0, 0);
             assert_eq!(
                 snapshot_metrics().l1_capture_max_entries,
-                5,
+                15,
                 "a depth-0 capture publishes its entries immediately"
             );
             abort_all();
-            for t in [ht, ht2, a, b, c] {
+            for t in [ht, ht2, big1, a, b, c] {
                 hashtable_release(t);
             }
         }
@@ -9455,7 +9826,11 @@ mod tests {
             let ty = shared_h_type();
             reset_snapshot_metrics();
             let value = vec![b'v'; 60 * 1024];
-            let ht = single_root_chain(ty, 70, &value);
+            // Miri scales the chain down (4.2 MB through the interpreter is
+            // too slow); the bound is still exercised because two 60 KiB
+            // entries cross PENDING_ITEM_MAX.
+            let n = if cfg!(miri) { 12 } else { 70 };
+            let ht = single_root_chain(ty, n, &value);
             let inbox = attach_ht(ht, false);
             test_pending_high_water_reset();
             super::touch(ht, 0, 0);
@@ -9468,9 +9843,10 @@ mod tests {
             while inbox.pop().is_some() {
                 items += 1;
             }
+            let min_items = if cfg!(miri) { 4 } else { 35 };
             assert!(
-                items >= 35,
-                "mid-loop flushes produce at least 35 items, got {items}"
+                items >= min_items,
+                "mid-loop flushes produce at least {min_items} items, got {items}"
             );
             abort_all();
             hashtable_release(ht);
@@ -9503,11 +9879,21 @@ mod tests {
             }
             assert_eq!(open_count_for(owner), n);
             let window = || Instant::now() + Duration::from_micros(200);
+            // 4c fix round 1 item 3: every clone has a distinct run, so the old
+            // O(open) `run_release_if_drained` scan would examine N entries on
+            // each seal. The O(1) `open_by_run` path examines none: the scan
+            // count must stay 0 (the RED mutation reports by_table.len()).
+            test_run_release_scans_reset();
             // First pump: only the head is stepped, so the dirty pass visits 1.
             let _ = test_pump_tail_take();
             let _ = view_pump(owner, window(), PumpSource::Tick);
             let (lookups, _tail) = test_pump_tail_take().expect("tail hook");
             assert_eq!(lookups, 1, "only the head is visited (never O(open))");
+            assert_eq!(
+                test_run_release_scans(),
+                0,
+                "run_release_if_drained must be O(1), never scan by_table"
+            );
             assert_eq!(
                 open_count_for(owner),
                 n - 1,
@@ -9527,21 +9913,23 @@ mod tests {
                 n - 1 - 4,
                 "head + three touched clones sealed (D1/D2/D3)"
             );
-            // Adopt two clones; the pinned set must iterate in attach order.
-            assert!(super::adopt(tables[5]), "adopt 5");
-            assert!(super::adopt(tables[6]), "adopt 6");
+            // Adopt two clones in REVERSE attach order (6 then 5). The pinned
+            // set is keyed `(seq, key)`, so it must still iterate in attach
+            // order (5 then 6), and the first reclaim step must go to 5.
+            assert!(super::adopt(tables[6]), "adopt 6 first");
+            assert!(super::adopt(tables[5]), "adopt 5 second");
             let order: Vec<usize> =
                 super::with_registry(|reg| reg.pinned.iter().map(|&(_, k)| k).collect());
             assert_eq!(
                 order,
                 vec![tables[5] as usize, tables[6] as usize],
-                "pinned order is attach order"
+                "pinned order is attach order, not adopt order"
             );
-            // Expired deadline: exactly one reclaim step (M-a). The two
-            // adopted clones are the oldest open, so the head is itself pinned
-            // and pass 1 takes no step; the tail then makes 2 pinned lookups
-            // (the second is skipped after the deadline) plus 1 dirty lookup
-            // (the first pinned clone, marked before its reclaim step).
+            // Expired deadline: exactly one reclaim step (M-a), for the FIRST
+            // pinned clone in attach order (5). Its dirty-pass flush leaves a
+            // queued item; 6 is not stepped and stays empty. The tail makes 2
+            // pinned lookups (the second is skipped after the deadline) plus 1
+            // dirty lookup (the first pinned clone, marked before its step).
             let steps0 = test_reclaim_steps();
             let _ = test_pump_tail_take();
             let _ = view_pump(owner, Instant::now(), PumpSource::Tick);
@@ -9551,8 +9939,18 @@ mod tests {
                 1,
                 "exactly one reclaim step for the first pinned clone"
             );
+            assert!(
+                test_inbox_queued(tables[5]) > 0,
+                "the attach-first pinned clone (5) was stepped"
+            );
+            assert_eq!(
+                test_inbox_queued(tables[6]),
+                0,
+                "the second pinned clone (6) was not stepped after the deadline"
+            );
             assert_eq!(lookups, 2 + 1, "2 pinned lookups + 1 dirty (first pin)");
-            // Ample budget: both pinned clones are stepped to completion.
+            // Ample budget: both pinned clones are stepped to completion, so
+            // each now has a flushed item.
             let steps0 = test_reclaim_steps();
             let _ = view_pump(
                 owner,
@@ -9563,6 +9961,8 @@ mod tests {
                 test_reclaim_steps() - steps0 >= 2,
                 "both pinned clones stepped with ample budget"
             );
+            // They may complete and seal during the ample pump; the expired
+            // pass above already proved which clone the first step went to.
             abort_all();
             // Tables 5 and 6 were adopted: the clone owns them, so `abort_all`
             // hands their remainder to bio. Releasing them here would double
@@ -9624,6 +10024,100 @@ mod tests {
         }
     }
 
+    /// 4c fix round 1 item 3: the one-run variant (production shape: one run
+    /// per save). `run_release_if_drained`'s `open_by_run` lookup finds the run
+    /// live on every seal but the last. Reported, not a RED.
+    #[test]
+    #[cfg(not(miri))]
+    #[cfg_attr(debug_assertions, ignore = "release acceptance, reported")]
+    fn pump_tail_release_acceptance_one_run() {
+        unsafe {
+            let owner = new_owner();
+            let run = new_run();
+            let n = 16_000usize;
+            let ty = shared_h_type();
+            let mut tables: Vec<*mut Hashtable> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let ht = single_root_h_table(ty);
+                let hd = head(hashtable_size(ht), false);
+                let _ib = attach_in(ht, &run, owner, hd);
+                tables.push(ht);
+            }
+            let mut tails: Vec<Duration> = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let _ = test_pump_tail_take();
+                let _ = view_pump(
+                    owner,
+                    Instant::now() + Duration::from_micros(500),
+                    PumpSource::Tick,
+                );
+                if let Some((_, tail)) = test_pump_tail_take() {
+                    tails.push(tail);
+                }
+            }
+            tails.sort();
+            let med = tails[tails.len() / 2];
+            let p90 = tails[tails.len() * 9 / 10];
+            let max = *tails.last().expect("samples");
+            eprintln!(
+                "pump_tail one-run acceptance: median {med:?}, p90 {p90:?}, max {max:?} over {} pumps",
+                tails.len()
+            );
+            abort_all();
+            for ht in tables {
+                hashtable_release(ht);
+            }
+        }
+    }
+
+    /// 4c fix round 1 item 3: the touch variant (report-only). Each pump
+    /// touches a NON-head clone, so the seal batch exercises
+    /// `remove_from_open`'s `retain` fallback rather than the prefix drain.
+    #[test]
+    #[cfg(not(miri))]
+    #[cfg_attr(debug_assertions, ignore = "release acceptance, reported")]
+    fn pump_tail_release_acceptance_touch() {
+        unsafe {
+            let owner = new_owner();
+            let n = 16_000usize;
+            let ty = shared_h_type();
+            let mut tables: Vec<*mut Hashtable> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let ht = single_root_h_table(ty);
+                let _ib = attach_ht_owner(ht, false, owner);
+                tables.push(ht);
+            }
+            let mut tails: Vec<Duration> = Vec::with_capacity(200);
+            for i in 0..200 {
+                // The head is tables[i]; touch a non-head (tables[i+1]).
+                if let Some(ht) = tables.get(i + 1) {
+                    super::touch(*ht, 0, 0);
+                }
+                let _ = test_pump_tail_take();
+                let _ = view_pump(
+                    owner,
+                    Instant::now() + Duration::from_micros(500),
+                    PumpSource::Tick,
+                );
+                if let Some((_, tail)) = test_pump_tail_take() {
+                    tails.push(tail);
+                }
+            }
+            tails.sort();
+            let med = tails[tails.len() / 2];
+            let p90 = tails[tails.len() * 9 / 10];
+            let max = *tails.last().expect("samples");
+            eprintln!(
+                "pump_tail touch acceptance: median {med:?}, p90 {p90:?}, max {max:?} over {} pumps",
+                tails.len()
+            );
+            abort_all();
+            for ht in tables {
+                hashtable_release(ht);
+            }
+        }
+    }
+
     /// 4c-A O1 RED `cap_bound_pump_uses_full_budget`: a clone with far more
     /// work than the half budget means pass 1 ends `Deadline` and pass 2 runs
     /// the head again to the full deadline. Mutation (i) delete pass 2 makes
@@ -9655,9 +10149,12 @@ mod tests {
         }
     }
 
-    /// 4c-A O1 RED `head_remainder_respects_clone_ahead`: once the inbox is at
-    /// CLONE_AHEAD, the head is gated and pass 2 never runs. The gate is
-    /// counted once per call (FQ-5).
+    /// 4c-A O1 RED `head_remainder_respects_clone_ahead`: pass 1 ends
+    /// `Deadline` just below the gate and pass 2 reaches `Gated`. The gate is
+    /// counted once per call (FQ-5), and at least one remainder step runs.
+    ///
+    /// Mutations that must FAIL: pass 2 ignores the gate (many remainder steps,
+    /// no `Gated`); both passes counted (ahead_gated == 2).
     #[test]
     fn head_remainder_respects_clone_ahead() {
         unsafe {
@@ -9678,12 +10175,11 @@ mod tests {
                 settle_rehash_h(ht);
                 let n = table_n(ht);
                 assert!(n >= 2, "more than one root, so the clone stays open");
-                // Build a > 1 MiB chain in root 0 so one copy step fills the
-                // inbox.
+                // Build a > 1 MiB chain in root 0.
                 let value = vec![b'v'; 512];
                 let mut i = 0u32;
                 let mut placed = 0usize;
-                while placed < 2400 {
+                while placed < 8000 {
                     let f = format!("g-{i:06}");
                     let k = tmp_key(f.as_bytes());
                     if (h_hash(k.0 as *mut c_void) as usize) & (n - 1) == 0 {
@@ -9694,34 +10190,59 @@ mod tests {
                 }
             }
             let inbox = attach_ht(ht, false);
-            // Phase 1: expired-deadline steps copy root 0 and leave the clone
-            // open (the other buckets are still uncaptured). The check-before
-            // caps each step at PARTIAL_STEP_MAX, so it takes several steps to
-            // fill a > 1 MiB inbox.
+            // Fill to two steps below the gate with one expired-deadline step
+            // per pump (each step is exactly one PARTIAL_STEP_MAX window).
+            let target = super::CLONE_AHEAD - 3 * super::PARTIAL_STEP_MAX;
             for _ in 0..10_000 {
-                if inbox.queued_bytes() >= super::CLONE_AHEAD {
+                if inbox.queued_bytes() >= target {
                     break;
                 }
                 let _ = pump(Instant::now());
             }
             assert!(
-                inbox.queued_bytes() >= super::CLONE_AHEAD,
-                "the inbox fills"
+                inbox.queued_bytes() < super::CLONE_AHEAD,
+                "the inbox starts below the gate"
             );
             assert_eq!(open_count(), 1, "the clone stays open");
-            // Phase 2: an ample budget must not copy: the head is gated.
+            // One pump with a 20 ms budget and a 12 ms forced first step: pass
+            // 1 (10 ms) ends Deadline after that first step, leaving time for
+            // pass 2, which copies a few steps and then hits the gate. The long
+            // durations absorb host preemption of the CPU spin.
+            struct SpinGuard;
+            impl Drop for SpinGuard {
+                fn drop(&mut self) {
+                    super::set_copy_step_spin_us(0);
+                }
+            }
+            super::set_copy_step_spin_us(12_000);
+            let _sg = SpinGuard;
             let before = test_head_remainder_steps();
             let gated0 = snapshot_metrics().pump_ahead_gated;
-            let _ = pump(Instant::now() + Duration::from_millis(50));
-            assert_eq!(
-                test_head_remainder_steps() - before,
-                0,
-                "no copy step runs while the gate is closed"
+            let t0 = Instant::now();
+            let _ = pump(t0 + Duration::from_millis(20));
+            let elapsed = t0.elapsed();
+            let remainder_steps = test_head_remainder_steps() - before;
+            assert!(
+                remainder_steps >= 1,
+                "pass 2 runs at least one remainder step (got {remainder_steps})"
+            );
+            assert!(
+                remainder_steps <= 10,
+                "pass 2 reaches the gate quickly (got {remainder_steps} steps)"
             );
             assert_eq!(
                 snapshot_metrics().pump_ahead_gated - gated0,
                 1,
                 "the gate is counted exactly once per call (FQ-5)"
+            );
+            assert!(
+                inbox.queued_bytes() < super::CLONE_AHEAD + super::STEP_BYTES_BOUND,
+                "the inbox stops at the gate plus one step's bytes (got {})",
+                inbox.queued_bytes()
+            );
+            assert!(
+                elapsed < Duration::from_millis(60),
+                "the pump ends near its deadline, not after a long run (got {elapsed:?})"
             );
             abort_all();
             hashtable_release(ht);
@@ -9729,10 +10250,10 @@ mod tests {
     }
 
     /// 4c-A O1 RED `reclaim_keeps_first_step_with_pinned`: the pinned pass runs
-    /// before the head remainder, so two pinned clones both get a reclaim step
+    /// before the head remainder, so the pinned clones get real reclaim work
     /// even when the head still has work. Mutation: put pass 2 before the
     /// pinned pass; pass 2 then runs to the deadline and only the first pinned
-    /// clone's unconditional step happens.
+    /// clone's single step happens (reclaim time collapses).
     #[test]
     fn reclaim_keeps_first_step_with_pinned() {
         unsafe {
@@ -9744,23 +10265,35 @@ mod tests {
             }
             let _ih = attach_ht_owner(head_ht, false, owner);
             let mut hty = h_type();
-            let pin_a = small_h_table(&raw mut hty, 6);
-            let pin_b = small_h_table(&raw mut hty, 6);
+            // Real work for the reclaim walk, not a 6-entry table: the pass
+            // must consume a real share of the 2 ms budget.
+            let pin_n = if cfg!(miri) { 6 } else { 20_000 };
+            let pin_a = small_h_table(&raw mut hty, pin_n);
+            let pin_b = small_h_table(&raw mut hty, pin_n);
             let _ia = attach_ht_owner(pin_a, false, owner);
             hashtable_release(pin_a);
             let _ib = attach_ht_owner(pin_b, false, owner);
             hashtable_release(pin_b);
             test_reclaim_steps_reset();
-            let _ = view_pump(
-                owner,
-                Instant::now() + Duration::from_millis(2),
-                PumpSource::Tick,
-            );
+            let _ = test_reclaim_ns_take();
+            let budget = Duration::from_millis(2);
+            let _ = view_pump(owner, Instant::now() + budget, PumpSource::Tick);
+            let reclaim_ns = test_reclaim_ns_take();
             assert!(
                 test_reclaim_steps() >= 2,
-                "both pinned clones are stepped before the head remainder, got {}",
+                "the pinned reclaim pass runs before the head remainder, got {} steps",
                 test_reclaim_steps()
             );
+            // L3 drain rate: the pinned pass must keep at least 0.4x the
+            // budget. A pass 2 placed before it consumes the budget and the
+            // reclaim pass collapses to one step.
+            #[cfg(not(miri))]
+            assert!(
+                reclaim_ns >= (budget.as_nanos() as u64) * 2 / 5,
+                "pinned reclaim time {reclaim_ns} ns < 0.4 x {budget:?}"
+            );
+            #[cfg(miri)]
+            let _ = reclaim_ns;
             abort_all();
             hashtable_release(head_ht);
         }
@@ -9805,10 +10338,7 @@ mod tests {
             // writer would have) so the one reclaim step below DRAINS it and
             // advances the cursor past (0, 0); a fresh clone's first step is a
             // copy and leaves the cursor at (0, 0).
-            super::with_registry(|reg| {
-                let st = reg.by_table.get_mut(&(ht_a as usize)).expect("A open");
-                super::copy_step(st, Instant::now(), &mut None);
-            });
+            copy_step_marked(ht_a, Instant::now());
             test_reclaim_steps_reset();
             view_pump(owner_a, Instant::now(), PumpSource::Tick);
             let steps = test_reclaim_steps();
@@ -10225,9 +10755,11 @@ mod tests {
             assert!(!is_rehashing(ht));
             let n_roots = table_n(ht);
             assert!(n_roots >= 4);
-            // Root 0: 40 × 4 KiB entries (< PARTIAL_MIN_LEN) → small-entry
-            // partials under the check-before.
-            for i in 0..40 {
+            // Root 0: entries (< PARTIAL_MIN_LEN) → small-entry partials under
+            // the check-before. 20 already cross the 64 KiB bound; 40 is the
+            // native shape (Miri scales the root down).
+            let small_root_n: usize = if cfg!(miri) { 20 } else { 40 };
+            for i in 0..small_root_n {
                 let f = field_for_root(ht, 0, &format!("small-part-{i:02}"));
                 raw_h_set(ht, &f, &bigval((0x30 + i) as u8, 4 * 1024));
             }
@@ -10248,11 +10780,11 @@ mod tests {
             // Root 3: one huge entry copied by the pump as a partial.
             let pump_h = field_for_root(ht, 3, "pump-h");
             raw_h_set(ht, &pump_h, &bigval(0x43, 200 * 1024));
-            const N: usize = 40 + 3 + 5 + 1;
+            let n = small_root_n + 3 + 5 + 1;
             let inbox = attach_ht(ht, false);
             assert_eq!(
                 attached_entries_total(),
-                N,
+                n,
                 "the attach records every live entry"
             );
             // Touch root 1 (small before the huge) and root 2: both captures
@@ -10266,7 +10798,7 @@ mod tests {
             assert_eq!(open_count(), 0, "the clone drains");
             let m = snapshot_metrics();
             assert_eq!(
-                m.clone_entries_copied, N as u64,
+                m.clone_entries_copied, n as u64,
                 "every entry is copied exactly once across own items, small partials and plain chains"
             );
             assert_eq!(
@@ -10279,7 +10811,7 @@ mod tests {
             while let Some(item) = inbox.pop() {
                 sum_items += u64::from(item.count());
             }
-            assert_eq!(sum_items, N as u64, "the popped items carry N entries");
+            assert_eq!(sum_items, n as u64, "the popped items carry N entries");
             hashtable_set_resize_policy(ResizePolicy::Allow);
             hashtable_release(ht);
         }
@@ -10439,9 +10971,9 @@ mod tests {
 
     /// Per-test guard: clear the global test delay so a panic cannot leak a
     /// 3 ms step into the next test in the same process.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     struct DelayGuard;
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     impl Drop for DelayGuard {
         fn drop(&mut self) {
             super::set_copy_step_sleep_us(0);
@@ -10452,7 +10984,7 @@ mod tests {
     /// the latch belongs to pump A (the forced 3 ms step), and a later pump B
     /// with normal small steps leaves it unchanged. Mutations: latch every
     /// call; never latch.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     #[test]
     fn copy_step_max_latch_records_the_max_setting_call() {
         unsafe {
@@ -10488,6 +11020,20 @@ mod tests {
                 "the latch still belongs to pump A (got {})",
                 b.copy_step_max_pump_wall_us
             );
+            // 4c fix round 1 item 12: all four deltas must still be pump A's,
+            // not just the wall value.
+            assert_eq!(
+                b.copy_step_max_pump_cpu_us, a.copy_step_max_pump_cpu_us,
+                "pump B must not overwrite pump A's latched CPU delta"
+            );
+            assert_eq!(
+                b.copy_step_max_pump_nvcsw, a.copy_step_max_pump_nvcsw,
+                "pump B must not overwrite pump A's latched nvcsw delta"
+            );
+            assert_eq!(
+                b.copy_step_max_pump_nivcsw, a.copy_step_max_pump_nivcsw,
+                "pump B must not overwrite pump A's latched nivcsw delta"
+            );
             abort_all();
             hashtable_release(ht);
         }
@@ -10500,11 +11046,13 @@ mod tests {
     /// worker (load > 4), so the bound is 50 and a genuinely clean spin is
     /// still required. Mutations: wall and cpu swapped; cpu read from
     /// `CLOCK_MONOTONIC`.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     #[test]
     fn copy_step_max_latch_spin_is_on_cpu() {
         unsafe {
             let _g = DelayGuard;
+            // 4c fix round 1 item 12: named cap; the test prints the attempts.
+            const SPIN_ATTEMPTS: usize = 50;
             let mut ty = u64_type();
             let ht = new_u64_ht(&raw mut ty);
             for v in 0..2000u64 {
@@ -10512,7 +11060,9 @@ mod tests {
             }
             let _inbox = attach_ht(ht, false);
             let mut latched = None;
-            for _attempt in 0..50 {
+            let mut used = 0usize;
+            for attempt in 0..SPIN_ATTEMPTS {
+                used = attempt + 1;
                 reset_snapshot_metrics();
                 super::set_copy_step_spin_us(3000);
                 // Give the thread a fresh CFS slice before the 3 ms spin; the
@@ -10525,6 +11075,7 @@ mod tests {
                     break;
                 }
             }
+            eprintln!("spin latch: clean on attempt {used} of {SPIN_ATTEMPTS} (cap)");
             let m = latched.expect("50 fresh spin attempts must see nivcsw == 0");
             assert_eq!(
                 m.copy_step_max_pump_nvcsw, 0,
@@ -10550,7 +11101,7 @@ mod tests {
     /// ADR-0010 (c) 4c-B B5 RED `copy_step_max_latch_sleep_is_voluntary`: a
     /// 3 ms sleep makes a voluntary switch and spends most of its wall off
     /// CPU. Mutation: `nvcsw` and `nivcsw` swapped.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     #[test]
     fn copy_step_max_latch_sleep_is_voluntary() {
         unsafe {
@@ -10589,7 +11140,7 @@ mod tests {
     /// the reset.
     #[test]
     fn latch_fields_reset_with_run_counters() {
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
         unsafe {
             let _g = DelayGuard;
             reset_snapshot_metrics();
@@ -10619,7 +11170,7 @@ mod tests {
 
     /// ADR-0010 (c) 4c-B B5 acceptance (release only): the latch bracket costs
     /// at most 5 µs per pump call, median of 1001 brackets.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     #[test]
     #[cfg_attr(debug_assertions, ignore)]
     fn latch_bracket_costs_at_most_5us() {
@@ -11755,6 +12306,19 @@ mod tests {
         prop::collection::vec(any::<u8>(), 512 * 1024..=1024 * 1024)
     }
 
+    /// 4c fix round 1 item 8: the oracle mid-size class. Natively 20-60 KiB,
+    /// under Miri 4-15 KiB, at a low weight: below `PARTIAL_MIN_LEN`, so it
+    /// only opens a partial through the check-before (an accumulated step).
+    #[cfg(miri)]
+    fn arb_mid_value() -> impl Strategy<Value = Vec<u8>> {
+        (any::<u64>(), 4 * 1024usize..=15 * 1024).prop_map(|(x, n)| seeded_large(x, n))
+    }
+
+    #[cfg(not(miri))]
+    fn arb_mid_value() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 20 * 1024..=60 * 1024)
+    }
+
     /// Large-value weight in per-mille (Miri profile: 0). Read per case so
     /// the PC 500-op Miri run can lower it through the environment.
     fn large_per_mille() -> u32 {
@@ -11767,12 +12331,20 @@ mod tests {
 
     fn arb_value() -> impl Strategy<Value = Vec<u8>> {
         let pm = large_per_mille();
+        // 4c fix round 1 item 8: a low-weight mid-size class, so a step that
+        // already copied bytes can open a partial on a sub-64 KiB entry.
+        let mid = 20u32;
         if pm == 0 {
-            prop_oneof![1000 => arb_small_value()].boxed()
-        } else if pm >= 1000 {
-            prop_oneof![1000 => arb_large_value()].boxed()
+            prop_oneof![(1000 - mid) => arb_small_value(), mid => arb_mid_value()].boxed()
+        } else if pm >= 1000 - mid {
+            prop_oneof![(1000 - mid) => arb_large_value(), mid => arb_mid_value()].boxed()
         } else {
-            prop_oneof![(1000 - pm) => arb_small_value(), pm => arb_large_value()].boxed()
+            prop_oneof![
+                (1000 - pm - mid) => arb_small_value(),
+                pm => arb_large_value(),
+                mid => arb_mid_value(),
+            ]
+            .boxed()
         }
     }
 
@@ -11797,6 +12369,13 @@ mod tests {
         prop_oneof![
             2 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..40),
             1 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), BULK_TINY),
+            // 4c fix round 1 item 8: a mid-size chain shape. Several sub-64 KiB
+            // entries in one table accumulate over a step, so the check-before
+            // opens partials on entries below PARTIAL_MIN_LEN.
+            2 => prop::collection::vec(
+                (arb_field(), arb_mid_value(), arb_expiry()),
+                if cfg!(miri) { 12..24 } else { 24..48 },
+            ),
             huge_w => (
                 prop::collection::vec((arb_field(), arb_init_large_value(), arb_expiry()), 2..7),
                 prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..12),
@@ -12265,7 +12844,7 @@ mod tests {
                 let want_cases = proptest_config().cases as usize;
                 if cov.cases == want_cases {
                     eprintln!(
-                        "1c coverage: touch-resume {}/{}, advance completion {}/{}, adopt {}/{}, reclaim-partial {}/{}",
+                        "1c coverage: touch-resume {}/{}, advance completion {}/{}, adopt {}/{}, reclaim-partial {}/{}, small-partial-opens {}",
                         cov.cases_with_touch_resume,
                         cov.cases,
                         cov.cases_with_completion,
@@ -12273,7 +12852,8 @@ mod tests {
                         cov.cases_with_adopt,
                         cov.cases,
                         cov.cases_with_reclaim_partial,
-                        cov.cases
+                        cov.cases,
+                        cov.small_partial_opens
                     );
                 }
                 // C2: below 16 cases the floors are binomially fragile, and
@@ -12308,6 +12888,14 @@ mod tests {
                         "reclaim-partial coverage {} of {} cases is below 10%",
                         cov.cases_with_reclaim_partial,
                         cov.cases
+                    );
+                    // 4c fix round 1 item 8: the mid-size class must actually
+                    // open a partial below PARTIAL_MIN_LEN natively; removing
+                    // the check-before drives this to 0.
+                    #[cfg(not(miri))]
+                    prop_assert!(
+                        cov.small_partial_opens >= 1,
+                        "no sub-PARTIAL_MIN_LEN partial opened (check-before lost)"
                     );
                 }
                 prop_assert_eq!(open_count(), 0);

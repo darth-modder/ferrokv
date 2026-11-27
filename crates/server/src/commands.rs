@@ -4363,22 +4363,131 @@ mod lazy_expiry_tests {
         );
     }
 
-    /// 4c-B RED `config_resetstat_clears_snapshot_metrics` (FQ-12, FQ-8):
-    /// RESETSTAT clears the four server-side per-run event-loop fields, in
-    /// addition to the engine's `reset_snapshot_metrics()`.
+    /// 4c-B RED `config_resetstat_clears_snapshot_metrics` (FQ-12, FQ-8).
+    /// RESETSTAT clears the four server-side per-run event-loop fields, the
+    /// engine counters (a capture, a pump step and the latch) and the five
+    /// latch fields, as seen in INFO.
     #[test]
     fn config_resetstat_clears_snapshot_metrics() {
+        /// A clone-capable sink that drains at once (no writer backpressure).
+        struct DrainSink;
+        impl keyspace::SnapshotSink for DrainSink {
+            fn record(&mut self, _record: keyspace::Record) {}
+            fn supports_clones(&self) -> bool {
+                true
+            }
+            fn record_clones(
+                &mut self,
+                _batch: Vec<keyspace::CloneRecord>,
+            ) -> Result<(), Vec<keyspace::CloneRecord>> {
+                Ok(())
+            }
+        }
         let mut server = Server::new();
         server.snapshot_iter_pump_capture_max_us = 111;
         server.snapshot_iter_hist = [7; SNAPSHOT_ITER_HIST_BUCKETS];
         server.snapshot_eventloop_iter_max_us = 222;
         server.snapshot_eventloop_iters_over_10ms = 3;
+        // Make the engine counters non-zero: a capture (touch), a pump step and
+        // a latch (a forced slow step).
+        let run = keyspace::new_run();
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut h = db.hash_create(b"h");
+            h.set(b"big", &vec![b'v'; 100 * 1024], -1, false);
+            h.set(b"small", b"x", -1, false);
+            drop(h);
+            db.start_snapshot_run(Box::new(DrainSink), keyspace::DEFAULT_CLONE_MAX_BYTES, &run);
+        }
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut h = db.hash_write(b"h").expect("hash").expect("exists");
+            // A write while the clone is attached captures the slot (L1).
+            h.set(b"small", b"y", -1, false);
+        }
+        encodings::hashtable::view::set_copy_step_sleep_us(2_000);
+        server.store.snapshot_pump(std::time::Instant::now());
+        encodings::hashtable::view::set_copy_step_sleep_us(0);
+        let before = keyspace::snapshot_metrics();
+        assert!(
+            before.l1_capture_max_bytes > 0,
+            "the touch recorded a capture"
+        );
+        assert!(before.pump_call_max_us > 0, "the pump was recorded");
+        assert!(
+            before.copy_step_max_pump_wall_us > 0,
+            "the latch recorded the forced step"
+        );
         let reply = server.config(&args(&[b"CONFIG", b"RESETSTAT"]));
         assert_eq!(reply, b"+OK\r\n".to_vec());
         assert_eq!(server.snapshot_iter_pump_capture_max_us, 0);
         assert_eq!(server.snapshot_iter_hist, [0; SNAPSHOT_ITER_HIST_BUCKETS]);
         assert_eq!(server.snapshot_eventloop_iter_max_us, 0);
         assert_eq!(server.snapshot_eventloop_iters_over_10ms, 0);
+        let m = keyspace::snapshot_metrics();
+        assert_eq!(m.l1_capture_max_bytes, 0, "capture bytes reset");
+        assert_eq!(m.l1_capture_max_entries, 0, "capture entries reset");
+        assert_eq!(m.copy_step_max_us, 0, "copy-step max reset");
+        assert_eq!(m.pump_call_max_us, 0, "pump call max reset");
+        assert_eq!(m.copy_step_max_pump_wall_us, 0, "latch wall reset");
+        assert_eq!(m.copy_step_max_pump_cpu_us, 0, "latch cpu reset");
+        assert_eq!(m.copy_step_max_pump_nvcsw, 0, "latch nvcsw reset");
+        assert_eq!(m.copy_step_max_pump_nivcsw, 0, "latch nivcsw reset");
+        assert_eq!(m.copy_step_max_unpreempted_us, 0, "latch unpreempted reset");
+        // INFO reports the same zeros (the rig reads INFO, not the atomics).
+        let info = String::from_utf8_lossy(&server.info(false, &args(&[b"INFO"]))).into_owned();
+        for field in [
+            "snapshot_l1_capture_max_bytes:0\r\n",
+            "snapshot_l1_capture_max_entries:0\r\n",
+            "snapshot_copy_step_max_us:0\r\n",
+            "snapshot_pump_call_max_us:0\r\n",
+            "snapshot_copy_step_max_pump_wall_us:0\r\n",
+            "snapshot_copy_step_max_pump_cpu_us:0\r\n",
+            "snapshot_copy_step_max_pump_nvcsw:0\r\n",
+            "snapshot_copy_step_max_pump_nivcsw:0\r\n",
+            "snapshot_copy_step_max_unpreempted_us:0\r\n",
+        ] {
+            assert!(info.contains(field), "INFO persistence must carry {field}");
+        }
+        keyspace::abort_all();
+    }
+
+    /// 4c fix round 1 item 14 (B11): INFO `mem_allocator` reports the exact
+    /// allocator string (`jemalloc-<major>.<minor>.<bugfix>`,
+    /// `mimalloc-<v/100>.<(v/10)%10>.<v%10>`, or `libc`).
+    #[test]
+    fn info_mem_allocator_reports_the_global_allocator() {
+        let mut server = Server::new();
+        let info =
+            String::from_utf8_lossy(&server.info(false, &args(&[b"INFO", b"memory"]))).into_owned();
+        let line = info
+            .lines()
+            .find(|line| line.starts_with("mem_allocator:"))
+            .expect("INFO memory carries mem_allocator");
+        let name = line.strip_prefix("mem_allocator:").unwrap().trim();
+        assert_eq!(
+            name,
+            alloc_acct::allocator_name(),
+            "INFO matches the allocator"
+        );
+        #[cfg(feature = "jemalloc")]
+        {
+            assert!(name.starts_with("jemalloc-"), "got {name}");
+            let ver = name.strip_prefix("jemalloc-").unwrap();
+            let parts: Vec<&str> = ver.split('.').collect();
+            assert_eq!(parts.len(), 3, "jemalloc major.minor.bugfix (got {name})");
+            assert!(parts.iter().all(|p| p.parse::<u64>().is_ok()), "got {name}");
+        }
+        #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]
+        {
+            assert!(name.starts_with("mimalloc-"), "got {name}");
+            let ver = name.strip_prefix("mimalloc-").unwrap();
+            let parts: Vec<&str> = ver.split('.').collect();
+            assert_eq!(parts.len(), 3, "mimalloc major.minor.bugfix (got {name})");
+            assert!(parts.iter().all(|p| p.parse::<u64>().is_ok()), "got {name}");
+        }
+        #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+        assert_eq!(name, "libc", "got {name}");
     }
 
     #[test]

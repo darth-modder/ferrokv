@@ -2328,14 +2328,11 @@ fn pump_call_cpu_bracket_within_budget() {
     {
         let db = store.db(0).expect("db");
         let mut h = db.hash_create(b"h");
-        // 200 × 512 KiB ≈ 100 MiB: the head cannot drain in 200 × 200 µs.
-        for i in 0..200 {
-            h.set(
-                format!("f{i:04}").as_bytes(),
-                &vec![b'v'; 512 * 1024],
-                -1,
-                false,
-            );
+        // Tiny entries (4c fix round 1 item 5): a step copies many small
+        // entries, so CLONE_AHEAD is not driven by one 512 KiB item and the
+        // calls actually reach their budget. 1M entries outlast 200 x 200 µs.
+        for i in 0..1_000_000u32 {
+            h.set(format!("f{i:07}").as_bytes(), &[b'v'; 16], -1, false);
         }
     }
     let (sink, handle) =
@@ -2349,6 +2346,7 @@ fn pump_call_cpu_bracket_within_budget() {
     reset_snapshot_metrics();
     const BUDGET_US: u64 = 200;
     let mut kept = 0usize;
+    let mut reaching = 0usize;
     let mut violations = 0usize;
     for _ in 0..200 {
         if view::run_open(run.id()) == 0 {
@@ -2365,8 +2363,15 @@ fn pump_call_cpu_bracket_within_budget() {
         }
         kept += 1;
         let step_us = snapshot_metrics().copy_step_max_us;
-        if cpu_us > BUDGET_US + step_us + 100 {
+        // FQ-14: on the kept calls the WALL elapsed is within budget + step +
+        // 100 µs (4c fix round 1 item 5).
+        if wall_us > BUDGET_US + step_us + 100 {
             violations += 1;
+        }
+        // And the calls actually use their budget: at least 90 % reach
+        // 0.8 x budget, so the assertion above is not vacuous.
+        if wall_us * 10 >= BUDGET_US * 8 {
+            reaching += 1;
         }
     }
     assert!(
@@ -2375,7 +2380,11 @@ fn pump_call_cpu_bracket_within_budget() {
     );
     assert_eq!(
         violations, 0,
-        "{violations} calls exceeded budget {BUDGET_US} + copy_step_max + 100 µs of CPU"
+        "{violations} calls exceeded budget {BUDGET_US} + copy_step_max + 100 µs wall"
+    );
+    assert!(
+        reaching * 10 >= kept * 9,
+        "only {reaching}/{kept} kept calls reached 0.8 x budget {BUDGET_US} µs"
     );
     // Finish the run normally so the writer commits and the charges drain.
     let end = deadline();
