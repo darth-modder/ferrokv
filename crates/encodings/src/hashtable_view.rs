@@ -134,10 +134,175 @@ pub struct SnapshotMetrics {
     /// partial entry counts once, when it completes; the adopt pin adds 0.
     /// Per-run reset; never decremented.
     pub clone_entries_copied: u64,
+    /// Wall-microseconds of the `pump` call that set `copy_step_max_us`
+    /// (ADR-0010 (c) 4c-B B5 `thread_preempt` latch).
+    pub copy_step_max_pump_wall_us: u64,
+    /// Thread-CPU microseconds of the call that set `copy_step_max_us`.
+    pub copy_step_max_pump_cpu_us: u64,
+    /// `ru_nvcsw` (voluntary switches) delta of that call.
+    pub copy_step_max_pump_nvcsw: u64,
+    /// `ru_nivcsw` (involuntary switches) delta of that call.
+    pub copy_step_max_pump_nivcsw: u64,
+    /// Max over calls whose `ru_nivcsw` delta was 0 of that call's largest
+    /// copy step, in microseconds.
+    pub copy_step_max_unpreempted_us: u64,
 }
 
 /// L1 captures longer than this are stall samples (ADR-0010 (c) §8 G2).
 const L1_STALL_US: u64 = 2_000;
+
+// ---------------------------------------------------------------------------------------
+// ADR-0010 (c) 4c-B B5: the `thread_preempt` latch
+// ---------------------------------------------------------------------------------------
+
+/// The latched wall/CPU/switch deltas of the pump call that set
+/// `copy_step_max_us` (ADR-0010 (c) 4c-B; gate-spec
+/// `common.void.criteria.thread_preempt`). Non-Linux and Miri builds never
+/// write them, so they read 0.
+static SN_COPY_STEP_MAX_PUMP_WALL_US: AtomicU64 = AtomicU64::new(0);
+static SN_COPY_STEP_MAX_PUMP_CPU_US: AtomicU64 = AtomicU64::new(0);
+static SN_COPY_STEP_MAX_PUMP_NVCSW: AtomicU64 = AtomicU64::new(0);
+static SN_COPY_STEP_MAX_PUMP_NIVCSW: AtomicU64 = AtomicU64::new(0);
+/// Max of the largest copy step over calls with a zero involuntary-switch
+/// delta (the "unpreempted" sample the rig reads; no threshold here).
+static SN_COPY_STEP_MAX_UNPREEMPTED_US: AtomicU64 = AtomicU64::new(0);
+
+/// Fold a pump call's largest step into the unpreempted maximum. Pure so it
+/// can be unit-tested; a call that was involuntarily switched out
+/// (`nivcsw_delta != 0`) contributes nothing (ADR-0010 (c) 4c-B B5).
+fn fold_unpreempted(prev: u64, call_max_us: u64, nivcsw_delta: u64) -> u64 {
+    if nivcsw_delta == 0 {
+        prev.max(call_max_us)
+    } else {
+        prev
+    }
+}
+
+/// Hand-declared Linux FFI for the latch (ADR-0010 (c) 4c-B B5, FQ-7): the
+/// `encodings` crate has no `libc` dependency, so the two syscall structs are
+/// declared here and their layout is cross-checked against `libc` in the
+/// keyspace tests.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[doc(hidden)]
+pub mod preempt {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Timeval {
+        pub tv_sec: i64,
+        pub tv_usec: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Rusage {
+        pub ru_utime: Timeval,
+        pub ru_stime: Timeval,
+        /// `ru_nvcsw` is index [`N_VCSW`], `ru_nivcsw` is [`N_IVCSW`].
+        pub longs: [i64; 14],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Timespec {
+        pub tv_sec: i64,
+        pub tv_nsec: i64,
+    }
+
+    pub const RUSAGE_THREAD: i32 = 1;
+    pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+    /// `ru_nvcsw` index in [`Rusage::longs`].
+    pub const N_VCSW: usize = 12;
+    /// `ru_nivcsw` index in [`Rusage::longs`].
+    pub const N_IVCSW: usize = 13;
+
+    unsafe extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+
+    /// The calling thread's CPU time in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`).
+    pub fn thread_cpu_ns() -> u64 {
+        let mut ts = Timespec::default();
+        // SAFETY: `ts` points at a writable `Timespec`; on success the kernel
+        // fills it. On failure the value is ignored.
+        let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        if rc != 0 {
+            return 0;
+        }
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    }
+
+    /// The calling thread's `(ru_nvcsw, ru_nivcsw)`.
+    pub fn thread_switch_counts() -> (u64, u64) {
+        let mut ru = Rusage {
+            ru_utime: Timeval::default(),
+            ru_stime: Timeval::default(),
+            longs: [0; 14],
+        };
+        // SAFETY: `ru` points at a writable `Rusage`; on success the kernel
+        // fills it. On failure the counts are ignored.
+        let rc = unsafe { getrusage(RUSAGE_THREAD, &mut ru) };
+        if rc != 0 {
+            return (0, 0);
+        }
+        (ru.longs[N_VCSW] as u64, ru.longs[N_IVCSW] as u64)
+    }
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+thread_local! {
+    /// Largest copy step in the current pump call (µs).
+    static CALL_STEP_MAX_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the current pump call raised `SN_COPY_STEP_MAX_US`.
+    static CALL_SET_MAX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The latch bracket around one `pump` call (ADR-0010 (c) 4c-B B5). Constructed
+/// only when the owner has an open clone, so the no-save cost is zero.
+#[cfg(all(target_os = "linux", not(miri)))]
+struct PreemptBracket {
+    wall0: Instant,
+    cpu0_ns: u64,
+    nvcsw0: u64,
+    nivcsw0: u64,
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+impl PreemptBracket {
+    fn start() -> Self {
+        let _ = CALL_STEP_MAX_US.try_with(|c| c.set(0));
+        let _ = CALL_SET_MAX.try_with(|c| c.set(false));
+        let (nvcsw0, nivcsw0) = preempt::thread_switch_counts();
+        PreemptBracket {
+            wall0: Instant::now(),
+            cpu0_ns: preempt::thread_cpu_ns(),
+            nvcsw0,
+            nivcsw0,
+        }
+    }
+
+    fn finish(self) {
+        let wall_us = u64::try_from(self.wall0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let cpu_us = preempt::thread_cpu_ns().saturating_sub(self.cpu0_ns) / 1_000;
+        let (nvcsw1, nivcsw1) = preempt::thread_switch_counts();
+        let d_nvcsw = nvcsw1.saturating_sub(self.nvcsw0);
+        let d_nivcsw = nivcsw1.saturating_sub(self.nivcsw0);
+        let call_max = CALL_STEP_MAX_US.with(|c| c.get());
+        // Latch the four deltas of the call that set the run's copy-step max.
+        if CALL_SET_MAX.with(|c| c.get()) {
+            SN_COPY_STEP_MAX_PUMP_WALL_US.store(wall_us, Ordering::Relaxed);
+            SN_COPY_STEP_MAX_PUMP_CPU_US.store(cpu_us, Ordering::Relaxed);
+            SN_COPY_STEP_MAX_PUMP_NVCSW.store(d_nvcsw, Ordering::Relaxed);
+            SN_COPY_STEP_MAX_PUMP_NIVCSW.store(d_nivcsw, Ordering::Relaxed);
+        }
+        // Fold the unpreempted maximum (pure fn: unit-tested).
+        let prev = SN_COPY_STEP_MAX_UNPREEMPTED_US.load(Ordering::Relaxed);
+        let folded = fold_unpreempted(prev, call_max, d_nivcsw);
+        SN_COPY_STEP_MAX_UNPREEMPTED_US.store(folded, Ordering::Relaxed);
+    }
+}
 
 static SN_L1_STALLS: AtomicU64 = AtomicU64::new(0);
 static SN_L1_STALL_MAX_US: AtomicU64 = AtomicU64::new(0);
@@ -172,12 +337,18 @@ static SN_ATTACHED_BUCKETS: AtomicUsize = AtomicUsize::new(0);
 /// attached since the last [`reset_snapshot_metrics`] (G4
 /// `snapshot_last_attached_entries`, ADR-0010 (c) 4e-2i fix1b). O(1) at attach.
 static SN_ATTACHED_ENTRIES: AtomicUsize = AtomicUsize::new(0);
-/// ADR-0010 (c) step 4e-2h: test-only artificial delay for the G10 negative
-/// proof. Zero in every production build; the server's non-default
+/// ADR-0010 (c) step 4e-2h / 4c-B B6: test-only artificial delay for the G10
+/// negative proof. Bit 63 selects the busy-spin mode; bits 0-62 are the
+/// microseconds. Zero in every production build; the server's non-default
 /// `gate-negative-hooks` cargo feature can set it through the hidden
-/// [`set_copy_step_sleep_us`] setter. `pump` reads it once per call and at most
-/// one copy step (head or pinned reclaim) pays it.
-static SN_COPY_STEP_SLEEP_US: AtomicU64 = AtomicU64::new(0);
+/// [`set_copy_step_sleep_us`] / [`set_copy_step_spin_us`] setters. `pump` reads
+/// it once per call and at most one copy step (head or pinned reclaim) pays it.
+static SN_COPY_STEP_DELAY: AtomicU64 = AtomicU64::new(0);
+
+/// Bit 63 of [`SN_COPY_STEP_DELAY`]: 1 = busy spin, 0 = sleep (4c-B B6).
+const COPY_STEP_SPIN_BIT: u64 = 1 << 63;
+/// Bits 0-62 of [`SN_COPY_STEP_DELAY`]: the delay in microseconds.
+const COPY_STEP_US_MASK: u64 = !COPY_STEP_SPIN_BIT;
 /// Clones attached since the last [`reset_snapshot_metrics`]. This is the
 /// O(1) count the server records after its attach burst (M4); it is not a
 /// live open-clone count (an aborted attach still counts).
@@ -227,6 +398,11 @@ pub fn reset_snapshot_metrics() {
         &SN_CLONES_TOUCHED,
         &SN_CLONE_ENTRIES_COPIED,
         &SN_CLONES_ATTACHED,
+        &SN_COPY_STEP_MAX_PUMP_WALL_US,
+        &SN_COPY_STEP_MAX_PUMP_CPU_US,
+        &SN_COPY_STEP_MAX_PUMP_NVCSW,
+        &SN_COPY_STEP_MAX_PUMP_NIVCSW,
+        &SN_COPY_STEP_MAX_UNPREEMPTED_US,
     ] {
         counter.store(0, Ordering::Relaxed);
     }
@@ -239,14 +415,35 @@ pub fn reset_snapshot_metrics() {
     let _ = ITER_PUMP_NS.try_with(|n| n.set(0));
 }
 
-/// ADR-0010 (c) step 4e-2h: install a test-only delay in one copy step per
-/// `pump` call. `0` disables it (the production default). Always compiled so
-/// the server can reach it from its non-default `gate-negative-hooks` feature
-/// without adding an encodings cargo-feature seam; read-only for every other
-/// caller.
+/// ADR-0010 (c) step 4e-2h / 4c-B B6: install a test-only sleeping delay in
+/// one copy step per `pump` call. `0` disables it (the production default).
+/// Writable but clippy-banned outside the gate-negative config path (4e-2h
+/// carry (a)): the cost is one relaxed load per pump call plus an
+/// `Option::take` branch per copy step. Always compiled so the server can
+/// reach it from its non-default `gate-negative-hooks` feature without adding
+/// an encodings cargo-feature seam.
 #[doc(hidden)]
 pub fn set_copy_step_sleep_us(us: u64) {
-    SN_COPY_STEP_SLEEP_US.store(us, Ordering::Relaxed);
+    SN_COPY_STEP_DELAY.store(us & COPY_STEP_US_MASK, Ordering::Relaxed);
+}
+
+/// ADR-0010 (c) 4c-B B6: the busy-spin variant of
+/// [`set_copy_step_sleep_us`]. Runs at the same point (inside `CopyStepTimer`,
+/// consumed once per pump) and is tagged `executor-test-sleep`. Always
+/// compiled; clippy-banned outside the gate-negative config path.
+#[doc(hidden)]
+pub fn set_copy_step_spin_us(us: u64) {
+    SN_COPY_STEP_DELAY.store(
+        (us & COPY_STEP_US_MASK) | COPY_STEP_SPIN_BIT,
+        Ordering::Relaxed,
+    );
+}
+
+/// Read the packed test delay once per pump call: `(spin, microseconds)`.
+fn copy_step_delay() -> Option<(bool, u64)> {
+    let raw = SN_COPY_STEP_DELAY.load(Ordering::Relaxed);
+    let us = raw & COPY_STEP_US_MASK;
+    (us != 0).then_some((raw & COPY_STEP_SPIN_BIT != 0, us))
 }
 
 /// Read the per-run observability counters (INFO).
@@ -268,6 +465,11 @@ pub fn snapshot_metrics() -> SnapshotMetrics {
         hard_expand_kill_fill_pct: SN_HARD_EXPAND_KILL_FILL_PCT.load(Ordering::Relaxed),
         clones_touched: SN_CLONES_TOUCHED.load(Ordering::Relaxed),
         clone_entries_copied: SN_CLONE_ENTRIES_COPIED.load(Ordering::Relaxed),
+        copy_step_max_pump_wall_us: SN_COPY_STEP_MAX_PUMP_WALL_US.load(Ordering::Relaxed),
+        copy_step_max_pump_cpu_us: SN_COPY_STEP_MAX_PUMP_CPU_US.load(Ordering::Relaxed),
+        copy_step_max_pump_nvcsw: SN_COPY_STEP_MAX_PUMP_NVCSW.load(Ordering::Relaxed),
+        copy_step_max_pump_nivcsw: SN_COPY_STEP_MAX_PUMP_NIVCSW.load(Ordering::Relaxed),
+        copy_step_max_unpreempted_us: SN_COPY_STEP_MAX_UNPREEMPTED_US.load(Ordering::Relaxed),
     }
 }
 
@@ -436,7 +638,19 @@ fn record_pump_call(elapsed: Duration, source: PumpSource, count_tick: bool) {
 /// Record one copy step's duration; called only from the pump path.
 fn record_copy_step(elapsed: Duration) {
     let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    SN_COPY_STEP_MAX_US.fetch_max(us, Ordering::Relaxed);
+    let prev = SN_COPY_STEP_MAX_US.fetch_max(us, Ordering::Relaxed);
+    // ADR-0010 (c) 4c-B B5: the call that raises the run max is the one whose
+    // wall/CPU/switch deltas the latch records. This is production code in
+    // `record_copy_step`, not a `cfg(test)` hook in `CopyStepTimer` (F7).
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        if us > prev {
+            let _ = CALL_SET_MAX.try_with(|c| c.set(true));
+        }
+        let _ = CALL_STEP_MAX_US.try_with(|c| c.set(c.get().max(us)));
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = prev;
 }
 
 /// A run owns its charged-bytes and pin counters (FU-1C-RUNBYTES, A6).
@@ -2933,7 +3147,7 @@ unsafe fn run_head(
     dirty: &mut Vec<usize>,
     head_key: usize,
     until: Instant,
-    sleep_once: &mut Option<u64>,
+    sleep_once: &mut Option<(bool, u64)>,
     remainder: bool,
 ) -> HeadEnd {
     // `remainder` only drives a `cfg(test)` probe.
@@ -2998,19 +3212,22 @@ unsafe fn run_head(
 /// executor wait sites that hold `&mut Db`. Clippy bans the raw call here.
 #[allow(dead_code)] // 2a-ii: production callers land there.
 pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Duration {
+    // The latch brackets only calls with an open clone (no no-save cost).
+    let had_clone = open_count_for(owner) > 0;
     let t0 = Instant::now();
+    // ADR-0010 (c) 4c-B B5: the preemption latch reads sit inside the pump's
+    // measured window so their cost is charged honestly to pump time (FQ-7).
+    #[cfg(all(target_os = "linux", not(miri)))]
+    let bracket = had_clone.then(PreemptBracket::start);
     // Count tick calls only when a clone was already open at entry: a tick
     // that seals its last clone still counts, but a tick with nothing to pump
     // does not. The tick path also guards on `open_count() > 0`; this keeps
     // the field honest for direct callers (tests).
-    let count_tick = source == PumpSource::Tick && open_count_for(owner) > 0;
-    // ADR-0010 (c) step 4e-2h: at most one copy step per pump pays the
-    // test-only delay. Zero (production) leaves `sleep_once` as `None`, so the
-    // step loop only takes a branch.
-    let mut sleep_once = {
-        let us = SN_COPY_STEP_SLEEP_US.load(Ordering::Relaxed);
-        (us != 0).then_some(us)
-    };
+    let count_tick = source == PumpSource::Tick && had_clone;
+    // ADR-0010 (c) step 4e-2h / 4c-B B6: at most one copy step per pump pays
+    // the test-only delay. Zero (production) leaves `sleep_once` as `None`, so
+    // the step loop only takes a branch.
+    let mut sleep_once = copy_step_delay();
     let mut jobs: Vec<BioJob> = Vec::new();
     // 4c-A test probe: by_table lookups in the tail (steps 2 and 4) and the
     // wall time from the end of step 3 (head pass 2) to `elapsed`.
@@ -3151,6 +3368,12 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
     // registry borrow is dropped.
     for job in jobs {
         submit_job(job);
+    }
+    // ADR-0010 (c) 4c-B B5: finish the preemption bracket before `elapsed`, so
+    // its reads are charged to the pump call.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if let Some(b) = bracket {
+        b.finish();
     }
     let elapsed = t0.elapsed();
     #[cfg(test)]
@@ -3396,11 +3619,20 @@ unsafe fn continue_after(
     }
 }
 
-/// ADR-0010 (c) step 4e-2h: pay the test-only copy-step delay at most once per
-/// pump call (the `Option` is consumed by the first step, head or reclaim).
-fn maybe_sleep_copy_step(sleep_once: &mut Option<u64>) {
-    if let Some(us) = sleep_once.take() {
-        std::thread::sleep(Duration::from_micros(us));
+/// ADR-0010 (c) step 4e-2h / 4c-B B6: pay the test-only copy-step delay at
+/// most once per pump call (the `Option` is consumed by the first step, head
+/// or reclaim). Busy-spin mode burns CPU on the worker (tagged
+/// `executor-test-sleep`); sleep mode is a voluntary block.
+fn maybe_delay_copy_step(sleep_once: &mut Option<(bool, u64)>) {
+    if let Some((spin, us)) = sleep_once.take() {
+        if spin {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(us) {
+                std::hint::spin_loop();
+            }
+        } else {
+            std::thread::sleep(Duration::from_micros(us));
+        }
     }
 }
 
@@ -3413,7 +3645,7 @@ fn maybe_sleep_copy_step(sleep_once: &mut Option<u64>) {
 unsafe fn copy_step(
     st: &mut CloneState,
     deadline: Instant,
-    sleep_once: &mut Option<u64>,
+    sleep_once: &mut Option<(bool, u64)>,
 ) -> CopyOut {
     unsafe {
         // ADR-0010 (c) 4b: the per-step bound observed by G10. The guard covers
@@ -3421,7 +3653,7 @@ unsafe fn copy_step(
         // step-4e-2h test delay is paid inside the guarded window, so it feeds
         // `snapshot_copy_step_max_us` and the enclosing pump call.
         let _step_timer = CopyStepTimer(Instant::now());
-        maybe_sleep_copy_step(sleep_once);
+        maybe_delay_copy_step(sleep_once);
         // 4c-B B2: the step's copied-byte budget, reset per step. Every work
         // return path records it through the test hook.
         let mut copied = 0usize;
@@ -3672,7 +3904,7 @@ unsafe fn reclaim_step(
     st: &mut CloneState,
     deadline: Instant,
     jobs: &mut Vec<BioJob>,
-    sleep_once: &mut Option<u64>,
+    sleep_once: &mut Option<(bool, u64)>,
 ) -> CopyOut {
     let mut small = SmallBatch::new(&st.clone_bytes);
     let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small, sleep_once) };
@@ -3686,7 +3918,7 @@ unsafe fn reclaim_step_inner(
     deadline: Instant,
     jobs: &mut Vec<BioJob>,
     small: &mut SmallBatch,
-    sleep_once: &mut Option<u64>,
+    sleep_once: &mut Option<(bool, u64)>,
 ) -> CopyOut {
     unsafe {
         let ht = st.table;
@@ -3698,7 +3930,7 @@ unsafe fn reclaim_step_inner(
             // every `continue`/return below. The step-4e-2h test delay is paid
             // inside the timer when this is the pump's first step.
             let _step_timer = CopyStepTimer(Instant::now());
-            maybe_sleep_copy_step(sleep_once);
+            maybe_delay_copy_step(sleep_once);
             // M-a: no top-of-loop deadline check. The pump calls the first
             // pinned clone unconditionally so it always makes one step; the
             // post-step checks below then bound this call to that one step
@@ -10100,6 +10332,233 @@ mod tests {
             pump_until_drained_collect(&[&inbox]);
             hashtable_release(ht);
         }
+    }
+
+    /// ADR-0010 (c) 4c-B B5: `fold_unpreempted` ignores a call that was
+    /// involuntarily switched out. Mutation: ignore `nivcsw`.
+    #[test]
+    fn fold_unpreempted_excludes_involuntary_calls() {
+        assert_eq!(
+            super::fold_unpreempted(0, 5000, 0),
+            5000,
+            "first clean call"
+        );
+        assert_eq!(
+            super::fold_unpreempted(7000, 3000, 0),
+            7000,
+            "a smaller clean call keeps the running max"
+        );
+        assert_eq!(
+            super::fold_unpreempted(7000, 9000, 1),
+            7000,
+            "an involuntarily-preempted call contributes nothing"
+        );
+    }
+
+    /// Per-test guard: clear the global test delay so a panic cannot leak a
+    /// 3 ms step into the next test in the same process.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    struct DelayGuard;
+    #[cfg(all(target_os = "linux", not(miri)))]
+    impl Drop for DelayGuard {
+        fn drop(&mut self) {
+            super::set_copy_step_sleep_us(0);
+        }
+    }
+
+    /// ADR-0010 (c) 4c-B B5 RED `copy_step_max_latch_records_the_max_setting_call`:
+    /// the latch belongs to pump A (the forced 3 ms step), and a later pump B
+    /// with normal small steps leaves it unchanged. Mutations: latch every
+    /// call; never latch.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn copy_step_max_latch_records_the_max_setting_call() {
+        unsafe {
+            let _g = DelayGuard;
+            reset_snapshot_metrics();
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..2000u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let _inbox = attach_ht(ht, false);
+            // Pump A: one expired-deadline copy step, forced to 3 ms.
+            super::set_copy_step_sleep_us(3000);
+            pump(Instant::now());
+            let a = snapshot_metrics();
+            assert!(
+                a.copy_step_max_us >= 3000,
+                "the forced step is the copy-step max (got {})",
+                a.copy_step_max_us
+            );
+            assert!(
+                a.copy_step_max_pump_wall_us >= 3000,
+                "the latch records pump A's wall (got {})",
+                a.copy_step_max_pump_wall_us
+            );
+            // Pump B: normal small steps must not overwrite the latch.
+            super::set_copy_step_sleep_us(0);
+            pump(Instant::now());
+            pump(Instant::now());
+            let b = snapshot_metrics();
+            assert!(
+                b.copy_step_max_pump_wall_us >= 3000,
+                "the latch still belongs to pump A (got {})",
+                b.copy_step_max_pump_wall_us
+            );
+            abort_all();
+            hashtable_release(ht);
+        }
+    }
+
+    /// ADR-0010 (c) 4c-B B5 RED `copy_step_max_latch_spin_is_on_cpu`: a 3 ms
+    /// busy spin stays on CPU, makes no voluntary or involuntary switch, and
+    /// feeds the unpreempted maximum. Up to 10 fresh attempts (FQ-8); the 11th
+    /// is a failure, not a skip. Mutations: wall and cpu swapped; cpu read
+    /// from `CLOCK_MONOTONIC`.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn copy_step_max_latch_spin_is_on_cpu() {
+        unsafe {
+            let _g = DelayGuard;
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..2000u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let _inbox = attach_ht(ht, false);
+            let mut latched = None;
+            for _attempt in 0..10 {
+                reset_snapshot_metrics();
+                super::set_copy_step_spin_us(3000);
+                pump(Instant::now());
+                let m = snapshot_metrics();
+                if m.copy_step_max_us >= 3000 && m.copy_step_max_pump_nivcsw == 0 {
+                    latched = Some(m);
+                    break;
+                }
+            }
+            let m = latched.expect("10 fresh spin attempts must see nivcsw == 0");
+            assert_eq!(
+                m.copy_step_max_pump_nvcsw, 0,
+                "the spin made no voluntary switch"
+            );
+            assert!(
+                m.copy_step_max_pump_cpu_us.saturating_add(100)
+                    >= m.copy_step_max_pump_wall_us.saturating_mul(9) / 10,
+                "cpu {} vs wall {} (the spin is on CPU)",
+                m.copy_step_max_pump_cpu_us,
+                m.copy_step_max_pump_wall_us
+            );
+            assert!(
+                m.copy_step_max_unpreempted_us >= 3000,
+                "the clean spin feeds the unpreempted max (got {})",
+                m.copy_step_max_unpreempted_us
+            );
+            abort_all();
+            hashtable_release(ht);
+        }
+    }
+
+    /// ADR-0010 (c) 4c-B B5 RED `copy_step_max_latch_sleep_is_voluntary`: a
+    /// 3 ms sleep makes a voluntary switch and spends most of its wall off
+    /// CPU. Mutation: `nvcsw` and `nivcsw` swapped.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn copy_step_max_latch_sleep_is_voluntary() {
+        unsafe {
+            let _g = DelayGuard;
+            reset_snapshot_metrics();
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..2000u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let _inbox = attach_ht(ht, false);
+            super::set_copy_step_sleep_us(3000);
+            pump(Instant::now());
+            let m = snapshot_metrics();
+            assert!(m.copy_step_max_us >= 3000, "the forced sleep set the max");
+            assert!(
+                m.copy_step_max_pump_nvcsw >= 1,
+                "the sleep makes a voluntary switch (got {})",
+                m.copy_step_max_pump_nvcsw
+            );
+            assert!(
+                m.copy_step_max_pump_wall_us
+                    .saturating_sub(m.copy_step_max_pump_cpu_us)
+                    >= 2500,
+                "wall {} minus cpu {} must be the sleep",
+                m.copy_step_max_pump_wall_us,
+                m.copy_step_max_pump_cpu_us
+            );
+            abort_all();
+            hashtable_release(ht);
+        }
+    }
+
+    /// ADR-0010 (c) 4c-B B5 RED `latch_fields_reset_with_run_counters`: every
+    /// latch field is reset with the per-run counters. Mutation: omitted from
+    /// the reset.
+    #[test]
+    fn latch_fields_reset_with_run_counters() {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        unsafe {
+            let _g = DelayGuard;
+            reset_snapshot_metrics();
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..1000u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let _inbox = attach_ht(ht, false);
+            super::set_copy_step_sleep_us(3000);
+            pump(Instant::now());
+            assert!(
+                snapshot_metrics().copy_step_max_pump_wall_us > 0,
+                "the latch is non-zero before the reset"
+            );
+            abort_all();
+            hashtable_release(ht);
+        }
+        reset_snapshot_metrics();
+        let m = snapshot_metrics();
+        assert_eq!(m.copy_step_max_pump_wall_us, 0, "wall resets");
+        assert_eq!(m.copy_step_max_pump_cpu_us, 0, "cpu resets");
+        assert_eq!(m.copy_step_max_pump_nvcsw, 0, "nvcsw resets");
+        assert_eq!(m.copy_step_max_pump_nivcsw, 0, "nivcsw resets");
+        assert_eq!(m.copy_step_max_unpreempted_us, 0, "unpreempted resets");
+    }
+
+    /// ADR-0010 (c) 4c-B B5 acceptance (release only): the latch bracket costs
+    /// at most 5 µs per pump call, median of 1001 brackets.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn latch_bracket_costs_at_most_5us() {
+        let mut samples = Vec::with_capacity(1001);
+        for _ in 0..1001 {
+            let t = Instant::now();
+            let b = super::PreemptBracket::start();
+            b.finish();
+            samples.push(u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX));
+        }
+        samples.sort_unstable();
+        let median = samples[samples.len() / 2];
+        assert!(median <= 5, "median bracket cost {median} µs exceeds 5 µs");
+    }
+
+    /// ADR-0010 (c) 4c-B B5: off Linux (and under Miri) the five latch fields
+    /// are present and read 0.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn latch_fields_read_zero_off_linux() {
+        let m = snapshot_metrics();
+        assert_eq!(m.copy_step_max_pump_wall_us, 0);
+        assert_eq!(m.copy_step_max_pump_cpu_us, 0);
+        assert_eq!(m.copy_step_max_pump_nvcsw, 0);
+        assert_eq!(m.copy_step_max_pump_nivcsw, 0);
+        assert_eq!(m.copy_step_max_unpreempted_us, 0);
     }
 
     /// ADR-0010 (c) 4b fix1b: `snapshot_pump_ahead_gated` counts only tick

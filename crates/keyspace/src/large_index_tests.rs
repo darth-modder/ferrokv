@@ -612,3 +612,29 @@ mod proptest_index {
         }
     }
 }
+
+/// ADR-0010 (c) 4c-B B5 (FQ-7): the hand-declared `encodings` `Rusage` layout
+/// matches `libc::rusage`, and the two constants match. Guard: a wrong field
+/// order or size would misread `ru_nvcsw`/`ru_nivcsw` in the latch.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn preempt_rusage_layout_matches_libc() {
+    use std::mem::{offset_of, size_of};
+    use view::preempt::{CLOCK_THREAD_CPUTIME_ID, N_IVCSW, N_VCSW, RUSAGE_THREAD, Rusage};
+
+    assert_eq!(size_of::<Rusage>(), size_of::<libc::rusage>());
+    let longs_off = offset_of!(Rusage, longs);
+    let word = size_of::<i64>();
+    assert_eq!(
+        longs_off + N_VCSW * word,
+        offset_of!(libc::rusage, ru_nvcsw),
+        "ru_nvcsw offset"
+    );
+    assert_eq!(
+        longs_off + N_IVCSW * word,
+        offset_of!(libc::rusage, ru_nivcsw),
+        "ru_nivcsw offset"
+    );
+    assert_eq!(RUSAGE_THREAD, libc::RUSAGE_THREAD);
+    assert_eq!(CLOCK_THREAD_CPUTIME_ID, libc::CLOCK_THREAD_CPUTIME_ID);
+}

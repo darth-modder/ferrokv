@@ -160,6 +160,16 @@ operator surface is not a hidden footgun.
   synchronous command captured, including targets; a resumed partial counts one
   entry. Per command like `snapshot_l1_capture_max_bytes`; reset at BGSAVE start
   and by `CONFIG RESETSTAT`. FerroKV-specific.
+- **`snapshot_copy_step_max_pump_wall_us`, `snapshot_copy_step_max_pump_cpu_us`,
+  `snapshot_copy_step_max_pump_nvcsw`, `snapshot_copy_step_max_pump_nivcsw`,
+  `snapshot_copy_step_max_unpreempted_us`** (INFO persistence, integers, 0 when
+  no sample). ADR-0010 (c) 4c-B B5 (`thread_preempt`): the wall µs, thread-CPU
+  µs, voluntary (`ru_nvcsw`) and involuntary (`ru_nivcsw`) switch deltas of the
+  pump call that set `snapshot_copy_step_max_us`; the last is the max over calls
+  whose involuntary-switch delta was 0 of that call's largest step. Linux only
+  (`CLOCK_MONOTONIC`, `CLOCK_THREAD_CPUTIME_ID`, `getrusage(RUSAGE_THREAD)`);
+  other targets and Miri report 0. Reset at BGSAVE start and by `CONFIG
+  RESETSTAT`. FerroKV-specific.
 - **`CONFIG RESETSTAT` and the snapshot counters.** RESETSTAT calls
   `reset_snapshot_metrics()` (L1 capture/stall counters, copy/pump maxima, the
   `thread_preempt` latch) and zeroes the server-side per-run event-loop stats

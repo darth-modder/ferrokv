@@ -1183,6 +1183,11 @@ mod tests {
             "snapshot_traversal_us",
             "snapshot_traversal_done_us",
             "snapshot_copy_step_max_us",
+            "snapshot_copy_step_max_pump_wall_us",
+            "snapshot_copy_step_max_pump_cpu_us",
+            "snapshot_copy_step_max_pump_nvcsw",
+            "snapshot_copy_step_max_pump_nivcsw",
+            "snapshot_copy_step_max_unpreempted_us",
             "snapshot_pump_call_max_us",
             "snapshot_pump_ahead_gated",
             "snapshot_iter_pump_capture_max_us",
@@ -1244,6 +1249,26 @@ mod tests {
             (
                 "snapshot_clone_entries_copied",
                 metrics.clone_entries_copied,
+            ),
+            (
+                "snapshot_copy_step_max_pump_wall_us",
+                metrics.copy_step_max_pump_wall_us,
+            ),
+            (
+                "snapshot_copy_step_max_pump_cpu_us",
+                metrics.copy_step_max_pump_cpu_us,
+            ),
+            (
+                "snapshot_copy_step_max_pump_nvcsw",
+                metrics.copy_step_max_pump_nvcsw,
+            ),
+            (
+                "snapshot_copy_step_max_pump_nivcsw",
+                metrics.copy_step_max_pump_nivcsw,
+            ),
+            (
+                "snapshot_copy_step_max_unpreempted_us",
+                metrics.copy_step_max_unpreempted_us,
             ),
         ] {
             let needle = format!("{key}:{value}\r\n");
