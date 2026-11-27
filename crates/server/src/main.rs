@@ -1173,6 +1173,7 @@ mod tests {
             "snapshot_l1_stalls",
             "snapshot_l1_stall_max_us",
             "snapshot_l1_capture_max_bytes",
+            "snapshot_l1_capture_max_entries",
             "snapshot_pump_us",
             "snapshot_pump_calls",
             "snapshot_pump_wait_calls",

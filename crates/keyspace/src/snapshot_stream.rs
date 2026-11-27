@@ -4186,7 +4186,7 @@ mod clone_writer_tests {
             .unwrap_or_else(|e| e.into_inner());
         let _bio = crate::lazyfree::BioGuard::new();
         let mut store = KvStore::new();
-        // Two fields larger than a copy step (256 KiB native / 16 KiB under
+        // Two fields larger than a copy step (64 KiB native / 16 KiB under
         // Miri): completing the first one queues an item, while the second
         // slot is still uncaptured, so the clone stays unsealed.
         let big0 = vec![b'a'; 300 * 1024];

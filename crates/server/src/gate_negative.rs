@@ -241,7 +241,7 @@ mod tests {
             large_hash(server.store.db(0).expect("db0"), format!("h{i}").as_bytes());
         }
         // 1 s makes "one sleep per pump" unambiguous: a 600 KiB hash needs at
-        // least three 256 KiB copy steps, so a per-step delay would cost >= 3 s
+        // least three 64 KiB copy steps, so a per-step delay would cost >= 3 s
         // per pump, well above the 2 s upper bound asserted below.
         let n = 1_000_000u64;
 
@@ -270,7 +270,7 @@ mod tests {
 
         // Hook on: two pumps on the same data. Each pump call installs a fresh
         // `sleep_once`, so each pays exactly one delay; a per-step delay would
-        // pay one per 256 KiB copy step and blow both upper bounds.
+        // pay one per 64 KiB copy step and blow both upper bounds.
         config_set(
             &mut server,
             b"snapshot-test-copy-step-sleep-us",

@@ -155,3 +155,16 @@ operator surface is not a hidden footgun.
   verbatim by CONFIG GET. A ceiling below `snapshot-pump-cap-us` is inert
   (`max(cap, ·)` wins); `snapshot-min-duty-pct = 100` makes the ceiling bind.
   FerroKV-specific; Valkey has no such option.
+- **`snapshot_l1_capture_max_entries`** (INFO persistence, integer, 0 when no
+  capture). ADR-0010 (c) 4c-B (F3): the max over the run of the entries one
+  synchronous command captured, including targets; a resumed partial counts one
+  entry. Per command like `snapshot_l1_capture_max_bytes`; reset at BGSAVE start
+  and by `CONFIG RESETSTAT`. FerroKV-specific.
+- **`CONFIG RESETSTAT` and the snapshot counters.** RESETSTAT calls
+  `reset_snapshot_metrics()` (L1 capture/stall counters, copy/pump maxima, the
+  `thread_preempt` latch) and zeroes the server-side per-run event-loop stats
+  (`snapshot_iter_pump_capture_max_us`, `snapshot_iter_hist`,
+  `snapshot_eventloop_iter_max_us`, `snapshot_eventloop_iters_over_10ms`). It
+  never touches the `snapshot_last_*` fields or `snapshot_t_last_work_us`; a
+  mid-save RESETSTAT therefore invalidates that run's per-run counters while
+  `CloneState.touched` survives (4c-B, FQ-12).

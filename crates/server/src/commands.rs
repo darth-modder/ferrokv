@@ -3908,6 +3908,18 @@ impl Server {
             self.prev_err_count = 0;
             // port of valkey-9.1.2 lazyfree.c:lazyfreeResetStats
             keyspace::lazyfree::reset_stats();
+            // 4c-B (FQ-12): CONFIG RESETSTAT also clears the snapshot per-run
+            // engine counters (l1 captures, copy/pump maxima, the latch) and the
+            // server-side per-run event-loop stats. It never touches the
+            // `snapshot_last_*` fields or control state (e.g.
+            // `snapshot_t_last_work_us`). A mid-save RESETSTAT therefore
+            // invalidates that run's per-run counters while `CloneState.touched`
+            // survives (documented in PORT-MAP).
+            keyspace::reset_snapshot_metrics();
+            self.snapshot_iter_pump_capture_max_us = 0;
+            self.snapshot_iter_hist = [0; SNAPSHOT_ITER_HIST_BUCKETS];
+            self.snapshot_eventloop_iter_max_us = 0;
+            self.snapshot_eventloop_iters_over_10ms = 0;
             simple(b"OK")
         } else if eq(&a[1], b"get") {
             self.config_get(a)
@@ -4349,6 +4361,24 @@ mod lazy_expiry_tests {
                 args(&[b"EXEC"]),
             ]
         );
+    }
+
+    /// 4c-B RED `config_resetstat_clears_snapshot_metrics` (FQ-12, FQ-8):
+    /// RESETSTAT clears the four server-side per-run event-loop fields, in
+    /// addition to the engine's `reset_snapshot_metrics()`.
+    #[test]
+    fn config_resetstat_clears_snapshot_metrics() {
+        let mut server = Server::new();
+        server.snapshot_iter_pump_capture_max_us = 111;
+        server.snapshot_iter_hist = [7; SNAPSHOT_ITER_HIST_BUCKETS];
+        server.snapshot_eventloop_iter_max_us = 222;
+        server.snapshot_eventloop_iters_over_10ms = 3;
+        let reply = server.config(&args(&[b"CONFIG", b"RESETSTAT"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert_eq!(server.snapshot_iter_pump_capture_max_us, 0);
+        assert_eq!(server.snapshot_iter_hist, [0; SNAPSHOT_ITER_HIST_BUCKETS]);
+        assert_eq!(server.snapshot_eventloop_iter_max_us, 0);
+        assert_eq!(server.snapshot_eventloop_iters_over_10ms, 0);
     }
 
     #[test]

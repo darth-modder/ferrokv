@@ -179,6 +179,49 @@ pub fn jemalloc_background_thread() -> Option<bool> {
     None
 }
 
+/// The process allocator's name for INFO `mem_allocator` (FT-1, 4c-B).
+///
+/// `jemalloc-<major>.<minor>.<bugfix>` from `mallctl("version")` (Valkey's
+/// `zmalloc.h:ZMALLOC_LIB` shape), `mimalloc-<v/100>.<(v/10)%10>.<v%10>` from
+/// `mi_version()` (212 -> `mimalloc-2.1.2`), or `libc` otherwise.
+pub fn allocator_name() -> String {
+    #[cfg(feature = "jemalloc")]
+    {
+        let mut vp: *const std::os::raw::c_char = std::ptr::null();
+        let mut len = std::mem::size_of::<*const std::os::raw::c_char>();
+        // SAFETY: name is NUL-terminated; oldp/oldlenp point to a char* and its size.
+        let rc = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                c"version".as_ptr(),
+                (&mut vp as *mut *const std::os::raw::c_char).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && !vp.is_null() {
+            // SAFETY: jemalloc returns a NUL-terminated static version string.
+            let s = unsafe { std::ffi::CStr::from_ptr(vp) }.to_string_lossy();
+            let ver = s.split('-').next().unwrap_or(&s);
+            return format!("jemalloc-{ver}");
+        }
+        return "libc".to_string();
+    }
+    #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]
+    {
+        // SAFETY: `mi_version` is a pure accessor in libmimalloc.
+        let v = unsafe { libmimalloc_sys::mi_version() };
+        if v > 0 {
+            return format!("mimalloc-{}.{}.{}", v / 100, (v / 10) % 10, v % 10);
+        }
+        return "libc".to_string();
+    }
+    #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+    {
+        "libc".to_string()
+    }
+}
+
 pub struct AccountedAllocator;
 
 // With the `global` feature this crate installs the allocator itself, so a binary that
@@ -269,6 +312,19 @@ unsafe impl GlobalAlloc for AccountedAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FT-1 (4c-B): `allocator_name` names the allocator this build ships.
+    #[test]
+    fn allocator_name_reports_the_global_allocator() {
+        let name = allocator_name();
+        assert!(!name.is_empty());
+        #[cfg(feature = "jemalloc")]
+        assert!(name.starts_with("jemalloc-"), "got {name}");
+        #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]
+        assert!(name.starts_with("mimalloc-"), "got {name}");
+        #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+        assert_eq!(name, "libc", "got {name}");
+    }
     // Each test uses its own accounting slots (tests run on their own threads), so the
     // assertions do not depend on what other tests allocate concurrently.
     #[test]

@@ -3,7 +3,7 @@
 //! The registry, the marker byte, attach, touch, the whole-chain pump,
 //! partials, retire, seal, abort, the item format and the thread-local
 //! resize-policy holds. An entry >= 64 KiB travels as a partial in pieces of
-//! at most 256 KiB per copy step; the pump keeps stepping until its deadline,
+//! at most 64 KiB per copy step; the pump keeps stepping until its deadline,
 //! so no single copy step blocks longer than the budget (G10, M4).
 //! Adopt/reclaim (1d) and steal (1e) are not here: a Replace or Delete target
 //! at or after the partial cursor is copied, not stolen.
@@ -95,6 +95,10 @@ pub struct SnapshotMetrics {
     /// command, including the target entry's pre-image: an upper bound on the
     /// ADR's "non-target" payload, not that narrower quantity.
     pub l1_capture_max_bytes: u64,
+    /// Largest number of entries one command captured synchronously, including
+    /// targets (ADR-0010 (c) 4c-B, `snapshot_l1_capture_max_entries`). Per
+    /// command, like the bytes counter; a resumed partial counts one entry.
+    pub l1_capture_max_entries: u64,
     /// Total time spent inside every `pump` call in the run, in nanoseconds.
     /// Includes executor wait-loop pumps (they advance the same clones).
     pub pump_total_ns: u64,
@@ -138,6 +142,7 @@ const L1_STALL_US: u64 = 2_000;
 static SN_L1_STALLS: AtomicU64 = AtomicU64::new(0);
 static SN_L1_STALL_MAX_US: AtomicU64 = AtomicU64::new(0);
 static SN_L1_CAPTURE_MAX_BYTES: AtomicU64 = AtomicU64::new(0);
+static SN_L1_CAPTURE_MAX_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static SN_PUMP_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 static SN_PUMP_CALLS: AtomicU64 = AtomicU64::new(0);
 static SN_PUMP_WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -183,6 +188,8 @@ thread_local! {
     static L1_CMD_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// Payload bytes captured synchronously by the current command.
     static L1_CMD_BYTES: Cell<u64> = const { Cell::new(0) };
+    /// Entries captured synchronously by the current command.
+    static L1_CMD_ENTRIES: Cell<u64> = const { Cell::new(0) };
     /// Capture nanoseconds accumulated by the current command. The stall
     /// counters are per command (ADR §3.5), so the outermost end reads this.
     static L1_CMD_NS: Cell<u64> = const { Cell::new(0) };
@@ -208,6 +215,7 @@ pub fn reset_snapshot_metrics() {
         &SN_L1_STALLS,
         &SN_L1_STALL_MAX_US,
         &SN_L1_CAPTURE_MAX_BYTES,
+        &SN_L1_CAPTURE_MAX_ENTRIES,
         &SN_PUMP_TOTAL_NS,
         &SN_PUMP_CALLS,
         &SN_PUMP_WAIT_CALLS,
@@ -247,6 +255,7 @@ pub fn snapshot_metrics() -> SnapshotMetrics {
         l1_stalls: SN_L1_STALLS.load(Ordering::Relaxed),
         l1_stall_max_us: SN_L1_STALL_MAX_US.load(Ordering::Relaxed),
         l1_capture_max_bytes: SN_L1_CAPTURE_MAX_BYTES.load(Ordering::Relaxed),
+        l1_capture_max_entries: SN_L1_CAPTURE_MAX_ENTRIES.load(Ordering::Relaxed),
         pump_total_ns: SN_PUMP_TOTAL_NS.load(Ordering::Relaxed),
         pump_calls: SN_PUMP_CALLS.load(Ordering::Relaxed),
         pump_wait_calls: SN_PUMP_WAIT_CALLS.load(Ordering::Relaxed),
@@ -268,6 +277,7 @@ pub fn l1_command_begin() {
     let _ = L1_CMD_DEPTH.try_with(|depth| {
         if depth.get() == 0 {
             let _ = L1_CMD_BYTES.try_with(|bytes| bytes.set(0));
+            let _ = L1_CMD_ENTRIES.try_with(|entries| entries.set(0));
             let _ = L1_CMD_NS.try_with(|ns| ns.set(0));
         }
         depth.set(depth.get().saturating_add(1));
@@ -285,6 +295,7 @@ pub fn l1_command_end() {
             return;
         }
         let bytes = L1_CMD_BYTES.try_with(Cell::take).unwrap_or(0);
+        let entries = L1_CMD_ENTRIES.try_with(Cell::take).unwrap_or(0);
         let ns = L1_CMD_NS.try_with(Cell::take).unwrap_or(0);
         let us = ns / 1_000;
         // fix2 M-B: only a command that actually captured pays the relaxed
@@ -298,6 +309,9 @@ pub fn l1_command_end() {
         }
         if bytes != 0 {
             SN_L1_CAPTURE_MAX_BYTES.fetch_max(bytes, Ordering::Relaxed);
+        }
+        if entries != 0 {
+            SN_L1_CAPTURE_MAX_ENTRIES.fetch_max(entries, Ordering::Relaxed);
         }
     });
 }
@@ -372,7 +386,7 @@ pub fn attached_entries_total() -> usize {
 /// `l1_command_end` publishes them per command. At depth 0 (active expire,
 /// outside any command) there is no command to close, so each capture
 /// publishes its own bytes and time immediately (ADR §3.5).
-fn record_l1_capture(elapsed_ns: u64, bytes: u64) {
+fn record_l1_capture(elapsed_ns: u64, bytes: u64, entries: u64) {
     let _ = ITER_L1_NS.try_with(|cell| cell.set(cell.get().saturating_add(elapsed_ns)));
     let depth = L1_CMD_DEPTH.try_with(|d| d.get()).unwrap_or(0);
     if depth == 0 {
@@ -384,9 +398,13 @@ fn record_l1_capture(elapsed_ns: u64, bytes: u64) {
         if bytes != 0 {
             SN_L1_CAPTURE_MAX_BYTES.fetch_max(bytes, Ordering::Relaxed);
         }
+        if entries != 0 {
+            SN_L1_CAPTURE_MAX_ENTRIES.fetch_max(entries, Ordering::Relaxed);
+        }
         return;
     }
     let _ = L1_CMD_BYTES.try_with(|cell| cell.set(cell.get().saturating_add(bytes)));
+    let _ = L1_CMD_ENTRIES.try_with(|cell| cell.set(cell.get().saturating_add(entries)));
     let _ = L1_CMD_NS.try_with(|cell| cell.set(cell.get().saturating_add(elapsed_ns)));
 }
 
@@ -992,7 +1010,12 @@ pub(crate) const PARTIAL_MIN_LEN: usize = 64 * 1024;
 /// keeps taking steps until its deadline (M4), so it may advance a partial
 /// by more than this per pump. Miri uses 16 KiB (C2) so the 64-72 KiB Miri
 /// values span several steps and reach `Advanced` and an off > 0 resume.
-pub(crate) const PARTIAL_STEP_MAX: usize = if cfg!(miri) { 16 * 1024 } else { 256 * 1024 };
+pub(crate) const PARTIAL_STEP_MAX: usize = if cfg!(miri) { 16 * 1024 } else { 64 * 1024 };
+
+/// 4c-B: natively a whole entry < 64 KiB fits in one step (`PARTIAL_STEP_MAX = 64
+/// KiB`); under Miri the step is 16 KiB so the 64-72 KiB values span several
+/// steps. This assertion pins the native guarantee.
+const _: () = assert!(cfg!(miri) || PARTIAL_STEP_MAX + 1 >= PARTIAL_MIN_LEN);
 
 /// The frozen record head, captured at attach.
 #[derive(Clone, Copy, Debug)]
@@ -1676,7 +1699,7 @@ impl Registry {
     /// of ≤ 128 KB at 16k clones; the retain fallback (a non-head clone
     /// completed by a touch or a retire) is O(open · log sealed) integer
     /// compares, no hash lookups. `sync_open` stays for `abort_impl` only.
-    fn remove_from_open(&mut self, keys: &mut Vec<usize>) {
+    fn remove_from_open(&mut self, keys: &mut [usize]) {
         keys.sort_unstable();
         let n = self
             .open
@@ -2725,6 +2748,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
         // (a save is active), so the no-save write path pays nothing.
         let capture_start = Instant::now();
         let mut captured_bytes = 0u64;
+        let mut captured_entries = 0u64;
         #[cfg(test)]
         tests::test_l1_stall_delay();
         {
@@ -2789,6 +2813,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 // and its `Charge` moves with the buffer (R1, §2.6).
                 let part = st.partial.take().unwrap();
                 st.inbox.push(Item::bytes(part.buf, 1, part._c));
+                captured_entries += 1;
                 #[cfg(test)]
                 tests::test_touch_pending_at_completion(st.pending.len());
                 resume = None;
@@ -2803,6 +2828,14 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
             tests::test_touch_copy(st.pending.len() - before);
             debug_assert_eq!(st.pending.len() - before, want);
             st.pending_n += 1;
+            #[cfg(test)]
+            tests::test_pending_high_water(st.pending.len());
+            // FQ-2(a): keep `pending` bounded at PENDING_ITEM_MAX inside
+            // the loop, not only at slot end / pump end.
+            if st.pending.len() >= PENDING_ITEM_MAX {
+                st.flush_pending();
+            }
+            captured_entries += 1;
         }
         // `partial` is `None` here exactly when it was on this slot (N1).
         // L3: O(1) hard check, not `debug_assert`: in release a skipped
@@ -2817,6 +2850,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
         record_l1_capture(
             u64::try_from(capture_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             captured_bytes,
+            captured_entries,
         );
     }
 }
@@ -3065,8 +3099,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
         // O(open · log sealed) at worst, with no per-seal allocation.
         if !sealed.is_empty() {
             let mut runs: Vec<RunId> = Vec::new();
-            for i in 0..sealed.len() {
-                let key = sealed[i];
+            for &key in &sealed {
                 if let Some((run, job)) = seal_one_locked(reg, key) {
                     if let Some(job) = job {
                         jobs.push(job);
@@ -3191,7 +3224,7 @@ impl Drop for CopyStepTimer {
     }
 }
 
-/// One copy step's outcome (§2.4, §6.3): a copy step copies at most 256 KiB
+/// One copy step's outcome (§2.4, §6.3): a copy step copies at most 64 KiB
 /// from one entry. `Advanced` and `SlotCopied` both let the pump continue
 /// until its deadline (M4); only `Drained` and `Yielded` end the walk.
 enum CopyOut {
@@ -3302,6 +3335,13 @@ unsafe fn continue_after(
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
             debug_assert_eq!(st.pending.len() - before, len);
             st.pending_n += 1;
+            #[cfg(test)]
+            tests::test_pending_high_water(st.pending.len());
+            // FQ-2(a): keep `pending` bounded at PENDING_ITEM_MAX inside
+            // the loop, not only at slot end / pump end.
+            if st.pending.len() >= PENDING_ITEM_MAX {
+                st.flush_pending();
+            }
         }
         capture_done(st, blk_pos, root);
         st.cursor = (blk_pos, root + 1);
@@ -3318,7 +3358,7 @@ fn maybe_sleep_copy_step(sleep_once: &mut Option<u64>) {
 
 /// One head-clone copy step (§2.4): advance the partial first (N1), else copy
 /// the next 0-bit slot in walk order. An entry ≥ 64 KiB opens a partial and
-/// the step returns after its first ≤ 256 KiB; a completed partial is pushed
+/// the step returns after its first ≤ 64 KiB; a completed partial is pushed
 /// as one item with the walk continued from its position. The pump keeps
 /// taking steps until its deadline (M4), so this bound is per step, not per
 /// pump.
@@ -3352,7 +3392,7 @@ unsafe fn copy_step(
 
 /// Copy slot `(blk_pos, idx)`'s attach chain in walk order: whole entries
 /// land in `pending`; an entry ≥ 64 KiB opens a partial and the step returns
-/// after its first ≤ 256 KiB` step; when the walk ends the slot is captured.
+/// after its first ≤ 64 KiB` step; when the walk ends the slot is captured.
 /// Shared by the head copy cursor and the step-1d reclaim walk.
 unsafe fn copy_slot_at(st: &mut CloneState, blk_pos: usize, idx: usize) -> CopyOut {
     unsafe {
@@ -3393,6 +3433,13 @@ unsafe fn copy_slot_at(st: &mut CloneState, blk_pos: usize, idx: usize) -> CopyO
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
             debug_assert_eq!(st.pending.len() - before, len);
             st.pending_n += 1;
+            #[cfg(test)]
+            tests::test_pending_high_water(st.pending.len());
+            // FQ-2(a): keep `pending` bounded at PENDING_ITEM_MAX inside
+            // the loop, not only at slot end / pump end.
+            if st.pending.len() >= PENDING_ITEM_MAX {
+                st.flush_pending();
+            }
         }
         capture_done(st, blk_pos, idx);
         st.cursor = (blk_pos, idx + 1);
@@ -4328,7 +4375,7 @@ mod tests {
     }
 
     /// Pump one copy step at a time (`Instant::now()`) until a partial is
-    /// open, leaving it after a single ≤ 256 KiB advance. M4 makes a generous
+    /// open, leaving it after a single ≤ 64 KiB advance. M4 makes a generous
     /// pump keep stepping to completion, so tests that inspect an open
     /// partial drive the pump per step instead.
     fn pump_until_partial(ht: *mut Hashtable) {
@@ -6151,6 +6198,27 @@ mod tests {
         PUMP_TAIL.with(|c| c.take())
     }
 
+    // 4c-B FQ-2(a) probe: the high-water `pending.len()` since the last reset.
+    #[cfg(test)]
+    thread_local! {
+        static PENDING_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pending_high_water(len: usize) {
+        PENDING_HIGH_WATER.with(|c| c.set(c.get().max(len)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_high_water_reset() {
+        PENDING_HIGH_WATER.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_high_water_value() -> usize {
+        PENDING_HIGH_WATER.with(|c| c.get())
+    }
+
     // 4c-A O1 probe: copy steps taken by pass 2 (the head remainder).
     #[cfg(test)]
     thread_local! {
@@ -6571,7 +6639,7 @@ mod tests {
             let (ht, a, b, c, frozen) = same_slot_table(&raw mut ty, 0xB0);
             let inbox = attach_ht(ht, false);
             // One copy step: copies `probe` + `a`, opens the partial on
-            // `b`, advances one 256 KiB step.
+            // `b`, advances one 64 KiB step.
             pump_until_partial(ht);
             let bpos = test_entry_pos(ht, &b).unwrap();
             assert_eq!(bpos.2, 0, "single-bucket chain");
@@ -7061,7 +7129,7 @@ mod tests {
     ///
     /// Interrupted by a same-slot touch at `off == 0` (a fresh partial opened
     /// by `continue_after` after `b` completes) and mid-entry (the first
-    /// pump's 256 KiB step), with the target before, at and after the huge.
+    /// pump's 64 KiB step), with the target before, at and after the huge.
     /// The record must equal the frozen pre-image byte for byte, and the
     /// partial depth must be >= 1 so a layout change fails loudly instead of
     /// silently reverting to the depth-0 coverage the other scripts give.
@@ -7498,7 +7566,7 @@ mod tests {
     }
 
     /// LOW-5: `copy_range_of` is generic over segment boundaries; every
-    /// partial test used `off` 0 or 256 KiB inside a *value*. This exercises
+    /// partial test used `off` 0 or 64 KiB inside a *value*. This exercises
     /// windows that start inside a >= 64 KiB *field* and cross into the next
     /// segment (varint, field, varint, value), including zero-length and
     /// past-the-end windows.
@@ -7613,8 +7681,8 @@ mod tests {
     }
 
     /// §9 script + M4: a partial on a 16 MB field. One pump with a generous
-    /// budget keeps taking copy steps past the first 256 KiB, while every
-    /// individual copy step stays ≤ 256 KiB; the dump equals the pre-image
+    /// budget keeps taking copy steps past the first 64 KiB, while every
+    /// individual copy step stays ≤ 64 KiB; the dump equals the pre-image
     /// byte for byte. Skipped under Miri (16 MB through the interpreter is
     /// far too slow; covered natively).
     #[test]
@@ -7639,11 +7707,11 @@ mod tests {
             assert!(steps >= 2, "one pump must take multiple copy steps");
             assert!(
                 total > super::PARTIAL_STEP_MAX,
-                "one pump must advance the partial by more than 256 KiB (got {total})"
+                "one pump must advance the partial by more than 64 KiB (got {total})"
             );
             assert!(
                 max <= super::PARTIAL_STEP_MAX,
-                "each copy step must stay ≤ 256 KiB (got {max})"
+                "each copy step must stay ≤ 64 KiB (got {max})"
             );
             assert_eq!(
                 max,
@@ -8655,6 +8723,142 @@ mod tests {
             assert_eq!(table_n(ht), 1, "single root");
             assert!(!is_rehashing(ht), "no rehash");
             ht
+        }
+    }
+
+    /// 4c-B helper: a table whose root 0 holds exactly `n` tiny entries.
+    unsafe fn single_root_chain(ty: *mut HashtableType, n: usize, value: &[u8]) -> *mut Hashtable {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+            }
+        }
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Forbid);
+            let _g = Guard;
+            let ht = hashtable_create(ty);
+            assert!(hashtable_expand(ht, 16), "presize");
+            settle_rehash_h(ht);
+            let roots = table_n(ht);
+            assert!(roots >= 2);
+            let mut i = 0u32;
+            let mut placed = 0usize;
+            while placed < n {
+                let f = format!("e-{i:06}");
+                let k = tmp_key(f.as_bytes());
+                if (h_hash(k.0 as *mut c_void) as usize) & (roots - 1) == 0 {
+                    raw_h_set(ht, f.as_bytes(), value);
+                    placed += 1;
+                }
+                i += 1;
+            }
+            ht
+        }
+    }
+
+    /// 4c-B RED `partial_step_max_is_64_kib`: natively a copy step is 64 KiB
+    /// (16 KiB under Miri). Tests use the const, so reverting it fails here.
+    #[test]
+    fn partial_step_max_is_64_kib() {
+        let want = if cfg!(miri) { 16 * 1024 } else { 64 * 1024 };
+        assert_eq!(super::PARTIAL_STEP_MAX, want);
+    }
+
+    /// 4c-B RED `snapshot_metrics_record_l1_capture_entries` (F3). The counter
+    /// is the max over the run of the entries one command captured, including
+    /// targets; nested commands sum; a depth-0 capture publishes immediately.
+    ///
+    /// Mutations that must FAIL: (i) remove the `l1_command_end` fetch_max; (ii)
+    /// remove the depth-0 publish; (iii) count once per `touch_slot`, not per
+    /// entry; (iv) remove it from `reset_snapshot_metrics`.
+    #[test]
+    fn snapshot_metrics_record_l1_capture_entries() {
+        unsafe {
+            let ty = shared_h_type();
+            // Command 1: a chain of 7 entries.
+            reset_snapshot_metrics();
+            let ht = single_root_chain(ty, 7, b"x");
+            let _i = attach_ht(ht, false);
+            l1_command_begin();
+            super::touch(ht, 0, 0);
+            l1_command_end();
+            assert_eq!(
+                snapshot_metrics().l1_capture_max_entries,
+                7,
+                "a command that captures a 7-entry chain records 7"
+            );
+            // Command 2: fewer entries. A fresh reset proves the max semantics.
+            reset_snapshot_metrics();
+            let ht2 = single_root_chain(ty, 3, b"x");
+            let _i2 = attach_ht(ht2, false);
+            l1_command_begin();
+            super::touch(ht2, 0, 0);
+            l1_command_end();
+            assert_eq!(snapshot_metrics().l1_capture_max_entries, 3);
+            // Nested (EXEC): the outer command sees the sum 2 + 4.
+            reset_snapshot_metrics();
+            let a = single_root_chain(ty, 2, b"x");
+            let _ai = attach_ht(a, false);
+            let b = single_root_chain(ty, 4, b"x");
+            let _bi = attach_ht(b, false);
+            l1_command_begin();
+            super::touch(a, 0, 0);
+            l1_command_begin();
+            super::touch(b, 0, 0);
+            l1_command_end();
+            l1_command_end();
+            assert_eq!(
+                snapshot_metrics().l1_capture_max_entries,
+                6,
+                "nested captures sum into the outer command"
+            );
+            // Depth 0 (active expiry): no command to close, publish per capture.
+            reset_snapshot_metrics();
+            let c = single_root_chain(ty, 5, b"x");
+            let _ci = attach_ht(c, false);
+            super::touch(c, 0, 0);
+            assert_eq!(
+                snapshot_metrics().l1_capture_max_entries,
+                5,
+                "a depth-0 capture publishes its entries immediately"
+            );
+            abort_all();
+            for t in [ht, ht2, a, b, c] {
+                hashtable_release(t);
+            }
+        }
+    }
+
+    /// 4c-B RED `pending_high_water_bounded` (FQ-2(a)): a touch of a 70 × 60 KiB
+    /// chain flushes `pending` at PENDING_ITEM_MAX inside the loop, so the
+    /// high water stays `< PENDING_ITEM_MAX + PARTIAL_MIN_LEN`. Mutation: remove
+    /// the three mid-loop flushes (high water ≈ 4.2 MB).
+    #[test]
+    fn pending_high_water_bounded() {
+        unsafe {
+            let ty = shared_h_type();
+            reset_snapshot_metrics();
+            let value = vec![b'v'; 60 * 1024];
+            let ht = single_root_chain(ty, 70, &value);
+            let inbox = attach_ht(ht, false);
+            test_pending_high_water_reset();
+            super::touch(ht, 0, 0);
+            let hw = test_pending_high_water_value();
+            assert!(
+                hw < super::PENDING_ITEM_MAX + super::PARTIAL_MIN_LEN,
+                "pending high water {hw} must stay < PENDING_ITEM_MAX + PARTIAL_MIN_LEN"
+            );
+            let mut items = 0usize;
+            while inbox.pop().is_some() {
+                items += 1;
+            }
+            assert!(
+                items >= 35,
+                "mid-loop flushes produce at least 35 items, got {items}"
+            );
+            abort_all();
+            hashtable_release(ht);
         }
     }
 
@@ -9868,7 +10072,7 @@ mod tests {
             let (steps, total, max) = test_partial_steps();
             assert!(
                 max <= super::PARTIAL_STEP_MAX,
-                "every reclaim copy step copies ≤ 256 KiB of one entry (got {max})"
+                "every reclaim copy step copies ≤ 64 KiB of one entry (got {max})"
             );
             assert!(steps >= 2, "the 16 MB entry spans multiple copy steps");
             assert!(
@@ -10600,7 +10804,7 @@ mod tests {
     }
 
     /// Init-time huge values (R3). Native uses ≥ 512 KiB so a partial spans
-    /// several 256 KiB copy steps and stays open across ops; Miri uses
+    /// several 64 KiB copy steps and stays open across ops; Miri uses
     /// 64-72 KiB seeded values (C2), so the originals are cheap (with several
     /// huges sharing a chain, `continue_after` still leaves a fresh partial
     /// open).
