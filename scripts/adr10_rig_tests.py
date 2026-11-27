@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
-SPEC_SHA256 = "c01b2a715f5463c68100da5066f5a048feb96a859126227e8784609f4a01fcaf"
+SPEC_SHA256 = "51f5275a1f41bb1a66209f37cb82d6dc4d45a436f6480aca723bf9f6853a5d78"
 
 
 def load(name):
@@ -48,6 +48,7 @@ records = load("adr10_records")
 cellstate = load("adr10_cellstate")
 sampler = load("adr10_sampler")
 proc = load("adr10_proc")
+evaluation = load("adr10_eval")
 
 
 def gate_spec_path():
@@ -69,7 +70,7 @@ def real_spec():
     path = gate_spec_path()
     if path is None:
         raise AssertionError(
-            "the real v7 gate-spec is not reachable; pinned sha "
+            "the pinned v8.4 gate-spec is not reachable; pinned sha "
             f"{SPEC_SHA256}; set ADR10_GATE_SPEC")
     return spec.load(str(path), SPEC_SHA256)
 
@@ -661,6 +662,9 @@ RAW_ONLY_NUMERIC_LEAVES = {
     'cells.G2b.direct_checks.k_fields.1',
     'cells.G2b.direct_checks.k_fields.2',
     'cells.G2b.direct_checks.k_fields.3',
+    'cells.G2b.fit_validity.chain_lengths.0',
+    'cells.G2b.fit_validity.chain_lengths.1',
+    'cells.G2b.fit_validity.chain_lengths.2',
     'cells.G2b.over_the_wire.fields',
     'cells.G2b.over_the_wire.reps',
     'cells.G2b.reps',
@@ -4706,6 +4710,383 @@ def test_regression_FT_20_per_key_send_is_attested():
                if _pattern(comps) ==
                "phases[*].first_write.per_key[*].send_ns")
     assert row.src[0] == "A_file" and row.src[1].startswith("@/")
+
+
+
+_R4_FIELDS = {
+    "snapshot_clone_bytes_peak": 1000,
+    "snapshot_clone_pin_bytes_peak": 0,
+    "snapshot_retired_peak_bytes": 0,
+    "db_large_index_bytes": 0,
+    "snapshot_last_attached_bytes": 1000,
+    "snapshot_last_attached_buckets": 100,
+    "snapshot_clones_touched": 2,
+    "snapshot_last_attached_entries": 100,
+    "snapshot_clone_entries_copied": 90,
+    "snapshot_last_clones_attached": 16000,
+    "snapshot_last_attach_us": 1,
+    "snapshot_clone_done_us": 1000,
+    "snapshot_pump_calls": 10,
+    "snapshot_pump_ahead_gated": 0,
+    "snapshot_pump_wait_calls": 0,
+    "snapshot_hard_expand_kills": 0,
+    "snapshot_copy_step_max_us": 300,
+    "snapshot_pump_call_max_us": 1700,
+    "snapshot_l1_capture_max_bytes": 0,
+    "snapshot_l1_capture_max_entries": 0,
+    "snapshot_l1_stalls": 0,
+    "snapshot_l1_stall_max_us": 0,
+}
+
+
+def r4_cell(gate, row="R1", build="default", load="none",
+            config="hash/one/100/tiny"):
+    return evaluation.CellKey(row, gate, build, "linux", config, load)
+
+
+def _r4_segments(save_max=5.0, tput_ns=1000.0, tput_s=1000.0,
+                 p99_ns=1.0, p99_s=1.0):
+    def segment(throughput, p99, maximum):
+        return {"start_ns": 1, "end_ns": 2, "count": 10,
+                "throughput_ops_s": throughput, "p50_ms": 1.0,
+                "p99_ms": p99, "max_ms": maximum,
+                "over_threshold_count": 0}
+    return {"nosave": segment(tput_ns, p99_ns, 1.0),
+            "save": segment(tput_s, p99_s, save_max),
+            "drain": segment(tput_ns, p99_ns, 1.0)}
+
+
+def _r4_dump(dbsize=10):
+    return {"check_rdb": {"rc": 0, "tail": ""},
+            "valkey_load": {"rc": 0, "dbsize": dbsize, "log_tail": ""},
+            "expected_dbsize": dbsize}
+
+
+def _r4_phases(fields, rtt=1.0, fork_usec=3000, save_max=5.0,
+               first_write=1.0, tput_ns=1000.0, tput_s=1000.0,
+               p99_ns=1.0, p99_s=1.0, drain="drained"):
+    loadgen = {"mode": "closed", "clients": 50, "pipeline": 1,
+               "rate": tput_ns * 0.5, "read_pct": 90.0, "write_pct": 10.0}
+    phase_a = {"name": "A", "bgsave": {"rtt_ms": rtt},
+               "segments": _r4_segments(save_max, tput_ns, tput_s,
+                                        p99_ns, p99_s),
+               "loadgen": dict(loadgen), "info_post": {"fields": dict(fields)},
+               "drain_end_reason": drain, "dump": _r4_dump()}
+    if first_write is not None:
+        phase_a["first_write"] = {"first_write_ms": first_write}
+    if fork_usec is not None:
+        phase_a["fork_usec"] = fork_usec
+    phase_b = {"name": "B", "segments": _r4_segments(save_max, tput_ns,
+                                                    tput_s, p99_ns, p99_s),
+               "loadgen": dict(loadgen, mode="open"),
+               "info_post": {"fields": dict(fields)}, "dump": _r4_dump()}
+    return [phase_a, phase_b]
+
+
+def r4_rep(engine="ferrokv-default", row="R1", load="none", purpose="gate",
+           rtt=1.0, fork_usec=3000, save_max=5.0, first_write=1.0,
+           tput_ns=1000.0, tput_s=1000.0, p99_ns=1.0, p99_s=1.0,
+           fields=None, drain="drained", memory=None, dataset=None,
+           phases=None):
+    merged = dict(_R4_FIELDS)
+    merged.update(fields or {})
+    if phases is None:
+        phases = _r4_phases(merged, rtt=rtt, fork_usec=fork_usec,
+                            save_max=save_max, first_write=first_write,
+                            tput_ns=tput_ns, tput_s=tput_s, p99_ns=p99_ns,
+                            p99_s=p99_s, drain=drain)
+    if memory is None:
+        memory = {"phases": {"A": {
+            "pair_peak_bytes": 1000, "rss_peak_bytes": 500,
+            "rss_baseline_bytes": 100, "nosave_drift_bytes": 0,
+            "skewed_or_missed_pct": 0.0, "skew_error_bound_bytes": 0,
+            "valkey_sampling_miss_bound_bytes": 0}}}
+    if dataset is None:
+        dataset = {"S_bytes": 100 * 1024 * 1024, "N": 10, "K": 1}
+    return {
+        "id": {"rep_id": "0" * 16, "engine": engine, "purpose": purpose,
+               "row": row, "load": load, "config_key": "hash/one/100/tiny",
+               "config": {"type": "hash", "layout": "one", "size_mib": 100,
+                          "shape": "tiny"}},
+        "phases": phases, "memory": memory,
+        "prov": {"dataset": dataset},
+        "class": {"outcome": "VALID", "voided_clauses": []},
+    }
+
+
+def _r4_ref(gate, spec, **kwargs):
+    return evaluation.build_vref([r4_rep(engine="valkey", **kwargs)
+                                  for _ in range(spec.raw(f"cells.{gate}.reps"))],
+                                 spec, gate)
+
+
+def test_r4_probe_p1a_g1_without_a_reference_is_error():
+    spec = real_spec()
+    reps = [r4_rep(rtt=12.0) for _ in range(spec.raw("cells.G1.reps"))]
+    result = evaluation.eval_g1(r4_cell("G1"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+
+
+def test_r4_probe_p1b_g1_does_not_pool_valkey_reps():
+    spec = real_spec()
+    ref = _r4_ref("G1", spec)
+    reps = [r4_rep(engine="valkey") for _ in range(spec.raw("cells.G1.reps"))]
+    reps += [r4_rep(rtt=50.0) for _ in range(spec.raw("cells.G1.reps"))]
+    result = evaluation.eval_g1(r4_cell("G1"), reps, ref, {}, spec)
+    bar = next(c for c in result["clauses"] if c["name"] == "G1.bar")
+    assert bar["lhs"] == 50.0
+    assert result["verdict"] == "FAIL"
+
+
+def test_r4_probe_p1c_g1_valkey_fork_zero_is_error():
+    spec = real_spec()
+    ref = _r4_ref("G1", spec, fork_usec=0)
+    assert ref["state"] == "ERROR"
+    reps = [r4_rep(rtt=1.0) for _ in range(spec.raw("cells.G1.reps"))]
+    result = evaluation.eval_g1(r4_cell("G1"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+
+
+def test_r4_probe_p2a_g2_missing_first_write_is_error():
+    spec = real_spec()
+    ref = _r4_ref("G2", spec)
+    reps = [r4_rep() for _ in range(spec.raw("cells.G2.reps"))]
+    reps[0] = r4_rep(first_write=None)
+    result = evaluation.eval_g2(r4_cell("G2"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+
+
+def test_r4_probe_p2b_g2_without_a_valkey_fork_is_error():
+    spec = real_spec()
+    reps = [r4_rep(first_write=12.0)
+            for _ in range(spec.raw("cells.G2.reps"))]
+    result = evaluation.eval_g2(r4_cell("G2"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+
+
+def test_r4_probe_p3_g3_missing_ferro_ratio_is_error():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G3.reps"))]
+    del reps[0]["phases"][0]["segments"]["save"]["throughput_ops_s"]
+    result = evaluation.eval_g3(r4_cell("G3"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+
+
+def test_r4_probe_p3b_g3_valkey_ratios_do_not_feed_the_cell():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G3.reps"))]
+    reps += [r4_rep(engine="valkey", tput_s=1.0, p99_s=100.0)
+             for _ in range(spec.raw("cells.G3.reps"))]
+    result = evaluation.eval_g3(r4_cell("G3"), reps, None, {}, spec)
+    assert result["verdict"] == "PASS"
+
+
+def test_r4_probe_p4_g4_disabled_counter_is_error():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G4.reps"))]
+    del reps[0]["phases"][0]["info_post"]["fields"][
+        "snapshot_clone_bytes_peak"]
+    result = evaluation.eval_g4(r4_cell("G4"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+
+
+def test_r4_probe_p5_g12_digest_mismatch_fails_and_bad_digest_errors():
+    spec = real_spec()
+    ref = {"digest_write_free": "b" * 40}
+
+    def write_free(pre, dumped):
+        phase = {"name": "writefree", "digest_pre": pre,
+                 "digest_dump": dumped, "dump": _r4_dump()}
+        return r4_rep(purpose="write_free", phases=[phase])
+
+    reps = [r4_rep() for _ in range(spec.raw("cells.G12.reps"))]
+    reps.append(write_free("a" * 40, "a" * 40))
+    result = evaluation.eval_g12(r4_cell("G12"), reps, ref, {}, spec)
+    assert result["verdict"] == "FAIL"
+    reps[-1] = write_free("zz", "zz")
+    result = evaluation.eval_g12(r4_cell("G12"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+
+
+def test_r4_probe_p6_g10_zero_counters_is_error():
+    spec = real_spec()
+    fields = {"snapshot_copy_step_max_us": 0,
+              "snapshot_pump_call_max_us": 0,
+              "snapshot_clone_done_us": 0, "snapshot_pump_calls": 0}
+    reps = [r4_rep(fields=fields) for _ in range(spec.raw("cells.G10.reps"))]
+    result = evaluation.eval_g10(r4_cell("G10"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert "no_save_work" in result["reasons"]
+
+
+def test_r4_probe_p6b_g10_r4_skips_the_l10_pump_bar():
+    spec = real_spec()
+    fields = {"snapshot_copy_step_max_us": 400,
+              "snapshot_pump_call_max_us": 1800,
+              "snapshot_clone_done_us": 1000, "snapshot_pump_calls": 10}
+    reps = [r4_rep(row="R4", fields=fields)
+            for _ in range(spec.raw("cells.G10.reps"))]
+    result = evaluation.eval_g10(r4_cell("G10", row="R4"), reps, None, {},
+                                 spec)
+    assert not any(c["name"] == "G10.l10_l100_pump_call"
+                   for c in result["clauses"])
+    assert all(c["pass"] is True for c in result["clauses"]
+               if c["name"] in ("G10.pump_call", "G10.step",
+                                "G10.ceiling_trigger"))
+    assert result["verdict"] == "NOT_IMPLEMENTED"
+
+
+def test_r4_probe_p7_g1b_zero_attached_fails():
+    spec = real_spec()
+    ref = _r4_ref("G1b", spec)
+    fields = {"snapshot_last_clones_attached": 0}
+    reps = [r4_rep(fields=fields) for _ in range(spec.raw("cells.G1b.reps"))]
+    assert evaluation.eval_g1b(r4_cell("G1b"), reps, ref, {}, spec)[
+        "verdict"] == "FAIL"
+    assert evaluation.eval_g1b(r4_cell("G1b"), reps, None, {}, spec)[
+        "verdict"] == "ERROR"
+
+
+def test_r4_probe_p8_p8b_g15_is_a_later_increment():
+    assert not hasattr(evaluation, "eval_g15")
+
+
+def test_r4_probe_p9_g1_trigger_is_retest_not_fail():
+    spec = real_spec()
+    ref = _r4_ref("G1", spec)
+    reps = [r4_rep(rtt=value) for value in (1.0, 1.0, 1.0, 1.0, 9.0)]
+    result = evaluation.eval_g1(r4_cell("G1"), reps, ref, {}, spec)
+    assert result["verdict"] == "RETEST_TRIGGERED"
+    assert result["retest_triggered"] is True
+    assert next(c for c in result["clauses"]
+                if c["name"] == "G1.bar")["pass"] is True
+
+
+def test_r4_probe_p10_l8_is_a_later_increment():
+    assert not hasattr(evaluation, "eval_l8")
+
+
+def test_r4_every_clause_records_a_spec_key_path():
+    spec = real_spec()
+    g1_ref = _r4_ref("G1", spec)
+    g2_ref = _r4_ref("G2", spec)
+    g1b_ref = _r4_ref("G1b", spec)
+    g4_reps = [r4_rep() for _ in range(spec.raw("cells.G4.reps"))]
+    wf = r4_rep(purpose="write_free", phases=[{
+        "name": "writefree", "digest_pre": "a" * 40, "digest_dump": "a" * 40,
+        "dump": _r4_dump()}])
+    g12_reps = [r4_rep() for _ in range(spec.raw("cells.G12.reps"))] + [wf]
+    results = [
+        evaluation.eval_g1(r4_cell("G1"),
+                           [r4_rep() for _ in range(spec.raw("cells.G1.reps"))],
+                           g1_ref, {}, spec),
+        evaluation.eval_g1b(r4_cell("G1b"),
+                            [r4_rep() for _ in range(
+                                spec.raw("cells.G1b.reps"))],
+                            g1b_ref, {}, spec),
+        evaluation.eval_g2(r4_cell("G2"),
+                           [r4_rep() for _ in range(spec.raw("cells.G2.reps"))],
+                           g2_ref, {}, spec),
+        evaluation.eval_g3(r4_cell("G3"),
+                           [r4_rep() for _ in range(spec.raw("cells.G3.reps"))],
+                           None, {}, spec),
+        evaluation.eval_g4(r4_cell("G4"), g4_reps, None, {}, spec),
+        evaluation.eval_g10(r4_cell("G10"),
+                            [r4_rep() for _ in range(
+                                spec.raw("cells.G10.reps"))],
+                            None, {}, spec),
+        evaluation.eval_g12(r4_cell("G12"), g12_reps,
+                            {"digest_write_free": "a" * 40}, {}, spec),
+    ]
+    for result in results:
+        assert result["clauses"]
+        for clause in result["clauses"]:
+            assert clause["key_paths"]
+            assert all(isinstance(path, str) and path
+                       for path in clause["key_paths"])
+
+
+def test_r4_recoverage_g1_pass_and_fail():
+    spec = real_spec()
+    ref = _r4_ref("G1", spec)
+    good = [r4_rep(rtt=4.0) for _ in range(spec.raw("cells.G1.reps"))]
+    bad = [r4_rep(rtt=8.0) for _ in range(spec.raw("cells.G1.reps"))]
+    assert evaluation.eval_g1(r4_cell("G1"), good, ref, {}, spec)[
+        "verdict"] == "PASS"
+    assert evaluation.eval_g1(r4_cell("G1"), bad, ref, {}, spec)[
+        "verdict"] == "FAIL"
+
+
+def test_r4_recoverage_g2_first_write_bar():
+    spec = real_spec()
+    ref = _r4_ref("G2", spec)
+    good = [r4_rep(first_write=2.0, save_max=4.0)
+            for _ in range(spec.raw("cells.G2.reps"))]
+    bad = [r4_rep(first_write=8.0, save_max=4.0)
+           for _ in range(spec.raw("cells.G2.reps"))]
+    assert evaluation.eval_g2(r4_cell("G2"), good, ref, {}, spec)[
+        "verdict"] == "PASS"
+    assert evaluation.eval_g2(r4_cell("G2"), bad, ref, {}, spec)[
+        "verdict"] == "FAIL"
+
+
+def test_r4_recoverage_g10_invariant_and_ceiling():
+    spec = real_spec()
+    good = [r4_rep() for _ in range(spec.raw("cells.G10.reps"))]
+    assert evaluation.eval_g10(r4_cell("G10"), good, None, {}, spec)[
+        "verdict"] == "PASS"
+    fields = {"snapshot_copy_step_max_us": 600,
+              "snapshot_pump_call_max_us": 1700}
+    bad = [r4_rep(fields=fields)
+           for _ in range(spec.raw("cells.G10.reps"))]
+    result = evaluation.eval_g10(r4_cell("G10"), bad, None, {}, spec)
+    assert result["verdict"] == "FAIL"
+    assert not next(c for c in result["clauses"]
+                    if c["name"] == "G10.ceiling_trigger")["pass"]
+
+
+def test_r4_recoverage_g4_ni_never_passes_then_live():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G4.reps"))]
+    live = evaluation.eval_g4(r4_cell("G4"), reps, None, {}, spec)
+    assert live["verdict"] == "PASS"
+    for rep in reps:
+        del rep["phases"][0]["info_post"]["fields"][
+            "snapshot_last_attached_entries"]
+        del rep["phases"][0]["info_post"]["fields"][
+            "snapshot_clone_entries_copied"]
+    ni = evaluation.eval_g4(r4_cell("G4"), reps, None, {}, spec)
+    assert ni["verdict"] == "NOT_IMPLEMENTED"
+    assert any(c["pass"] == "NOT_IMPLEMENTED" for c in ni["clauses"])
+    assert evaluation.cell_outcome(ni) == "INCOMPLETE"
+
+
+def test_r4_g10_clause_level_voids_are_excluded():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G10.reps"))]
+    for rep in reps:
+        rep["phases"] = [rep["phases"][0]]
+    bad = {"snapshot_copy_step_max_us": 600,
+           "snapshot_pump_call_max_us": 1700}
+    reps[0]["phases"][0]["info_post"]["fields"].update(bad)
+    reps[0]["class"]["voided_clauses"] = ["G10.step",
+                                          "G10.ceiling_trigger"]
+    result = evaluation.eval_g10(r4_cell("G10"), reps, None, {}, spec)
+    assert sum(c["name"] == "G10.step" for c in result["clauses"]) \
+        == len(reps) - 1
+    assert result["verdict"] == "PASS"
+    assert "clause_voided:G10.step" in result["reasons"]
+
+
+def test_r4_phase_names_agree_between_spec_and_phases_for():
+    loaded = real_spec()
+    assert "R4ops" not in spec.NON_LOAD_PHASES
+    assert set(spec.R4_PHASE_NAMES) <= spec.NON_LOAD_PHASES
+    sv = {"wire_sizes_mib": [16, 8, 4],
+          "wire_ops": {"hash": [{} for _ in range(4)],
+                       "set": [{} for _ in range(4)]}}
+    names = records.PHASES_FOR("R4", "gate", "none", 0, "hash", sv)
+    assert set(names) == set(spec.R4_PHASE_NAMES)
 
 
 def main():

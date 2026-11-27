@@ -33,9 +33,10 @@ import hashlib
 import re
 from pathlib import Path
 
-# The dev-only prose table below was rewritten against gate-spec v7.  It is a
-# cross-check of the prose, never a gate input: gate mode refuses to run it.
-PROSE_SHA256 = "c01b2a715f5463c68100da5066f5a048feb96a859126227e8784609f4a01fcaf"
+# The dev-only prose table below was rewritten against gate-spec v7 and is
+# re-pinned to v8.4.  It is a cross-check of the prose, never a gate input:
+# gate mode refuses to run it.
+PROSE_SHA256 = "51f5275a1f41bb1a66209f37cb82d6dc4d45a436f6480aca723bf9f6853a5d78"
 
 YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 FORMULA_FACTOR = re.compile(r"\s*([0-9]+(?:\.[0-9]+)?)\s*\*")
@@ -640,8 +641,10 @@ ENGINES = {
     "T": "ferrokv-thread",
 }
 BUILDS = {"D": "default", "T": "thread"}
-NON_LOAD_PHASES = {"A", "B", "R4ops", "closed_loop", "writefree",
-                   "W16", "W8", "W4"}
+R4_PHASE_NAMES = tuple(f"R4_{size}_{k}" for size in (16, 8, 4)
+                       for k in range(4))
+NON_LOAD_PHASES = {"A", "B", "closed_loop", "writefree",
+                   "W16", "W8", "W4", *R4_PHASE_NAMES}
 WINDOWS_GATES = {"G2_windows", "G14", "timer_probe"}
 LOADLESS_GATES = {"L8"}
 
