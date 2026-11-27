@@ -3648,19 +3648,36 @@ def test_cellstate_gate_mode_quarantines_even_with_a_resolver():
     assert state["cells"]["c"]["state"] == "RUNNING"
 
 
-def test_cellstate_dev_flag_adopts_a_full_orphan_record():
-    loaded = real_spec()
-    root = scratch_dir("crash-adopt")
-    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+def _stored_golden_record(rec=None):
+    """A full golden rep with its derived class written into `class`."""
+    sp, ctx = real_spec(), golden_ctx()
+    rec = f1_record() if rec is None else rec
+    derived = records.classify_rep(rec, sp, ctx, mechanics)
+    rec["class"] = derived
+    return sp, ctx, rec, derived
+
+
+def _orphan_store(name, sp, ctx, rep_id, raw):
+    root = scratch_dir(name)
+    store = cellstate.CellStore(root, sp, run_id="run", group_id="group",
+                                boot_id="boot-a", pid=1, ctx=ctx)
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
-    crash_between_rep_and_event(root, "rep-adopt", full_rep_record())
-    recovered = store.recover_orphans(
-        resolver=lambda rep_id: {"cells": ["c"],
-                                 "engine": "ferrokv-default",
-                                 "attempt_no": 1},
-        gate_mode=False, test_allow_adopt=True)
+    store.write_rep(rep_id, raw)
+    return store
+
+
+def _adopt_resolver(rep_id):
+    return {"cells": ["c"], "engine": "ferrokv-default", "attempt_no": 1}
+
+
+def test_cellstate_dev_mode_adopts_a_full_valid_golden():
+    sp, ctx, rec, derived = _stored_golden_record()
+    assert derived["outcome"] == "VALID"
+    store = _orphan_store("r3b-adopt-valid", sp, ctx, F1_REP_ID,
+                          json.dumps(rec).encode())
+    recovered = store.recover_orphans(_adopt_resolver, gate_mode=False)
     assert recovered and recovered[0]["adopt"] is True
+    assert recovered[0]["outcome"] == "VALID"
     state = store.fold()
     assert state["integrity"] == [], state["integrity"]
     assert state["quarantined"] == []
@@ -3668,6 +3685,79 @@ def test_cellstate_dev_flag_adopts_a_full_orphan_record():
     store.complete_attempt(1)
     state = store.fold()
     assert state["cells"]["c"]["state"] == "COMPLETE"
+
+
+def test_cellstate_r3b_gate_mode_adopts_a_usable_record():
+    sp, ctx, rec, derived = _stored_golden_record()
+    store = _orphan_store("r3b-adopt-gate", sp, ctx, F1_REP_ID,
+                          json.dumps(rec).encode())
+    recovered = store.recover_orphans(_adopt_resolver, gate_mode=True)
+    assert recovered and recovered[0]["adopt"] is True
+    assert recovered[0]["outcome"] == derived["outcome"] == "VALID"
+    state = store.fold()
+    assert state["integrity"] == [], state["integrity"]
+    assert state["cells"]["c"]["valid"]["ferrokv-default"] == 1
+
+
+def test_cellstate_r3b_two_key_fake_record_is_quarantined():
+    sp, ctx = real_spec(), golden_ctx()
+    fake = {"schema": "adr10.rep/v1",
+            "class": {"outcome": "VALID", "criterion": None, "reasons": [],
+                      "missing_fields": [], "voided_clauses": []}}
+    store = _orphan_store("r3b-two-key", sp, ctx, "fake",
+                          json.dumps(fake).encode())
+    recovered = store.recover_orphans(_adopt_resolver)
+    assert recovered[0].get("adopt") is None
+    assert recovered[0]["reason"] == "tampered"
+    state = store.fold()
+    assert state["quarantined"][0]["rep_id"] == "fake"
+    assert state["cells"]["c"]["valid"] == {}
+
+
+def test_cellstate_r3b_tampered_record_is_quarantined_as_tampered():
+    sp, ctx, rec, _derived = _stored_golden_record()
+    raw = json.dumps(rec).encode()
+    old = ctx["run_id"].encode()
+    needle = b'"run_id": "' + old + b'"'
+    assert needle in raw
+    new = old[:-1] + (b"b" if old[-1:] != b"b" else b"a")
+    changed = raw.replace(needle, b'"run_id": "' + new + b'"', 1)
+    assert len(changed) == len(raw) and changed != raw
+    store = _orphan_store("r3b-tampered", sp, ctx, F1_REP_ID, changed)
+    recovered = store.recover_orphans(_adopt_resolver)
+    assert recovered[0].get("adopt") is None
+    assert recovered[0]["reason"] == "tampered"
+
+
+def test_cellstate_r3b_faithful_error_record_is_quarantined_with_reason():
+    rec = f1_record()
+    del rec["phases"][0]["dump"]["absent_before"]
+    sp, ctx, rec, derived = _stored_golden_record(rec)
+    assert derived["outcome"] == "ERROR"
+    assert derived["reasons"]
+    store = _orphan_store("r3b-faithful-error", sp, ctx, F1_REP_ID,
+                          json.dumps(rec).encode())
+    recovered = store.recover_orphans(_adopt_resolver)
+    assert recovered[0].get("adopt") is None
+    assert recovered[0]["reason"] == derived["reasons"][0]
+    state = store.fold()
+    assert state["cells"]["c"]["valid"] == {}
+
+
+def test_cellstate_r3b_rep_done_outcome_mismatch_is_an_integrity_error():
+    sp, ctx, rec, derived = _stored_golden_record()
+    assert derived["outcome"] == "VALID"
+    root = scratch_dir("r3b-mismatch")
+    store = cellstate.CellStore(root, sp, run_id="run", group_id="group",
+                                boot_id="boot-a", pid=1, ctx=ctx)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    sha = store.write_rep(F1_REP_ID, json.dumps(rec).encode())
+    store.rep_done(F1_REP_ID, sha, "INVALID", cells=["c"],
+                   engine="ferrokv-default", attempt_no=1)
+    state = store.fold()
+    assert any("rep_done_outcome_mismatch" in item
+               for item in state["integrity"]), state["integrity"]
+    assert state["cells"]["c"]["state"] == "ERROR"
 
 
 def test_cellstate_startup_is_the_production_path_and_quarantines():
