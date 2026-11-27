@@ -28,6 +28,7 @@ TIMED_PURPOSES = ("gate", "retest", "pilot", "negproof_control",
                   "negproof_mutant", "smoke", "writer_bound_tmpfs")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 _BITS_PER_BYTE = len("12345678")
+_MIB = 1024 * 1024
 
 ERROR = "ERROR"
 NI = "NOT_IMPLEMENTED"
@@ -234,7 +235,7 @@ def _bad_ref(ref):
 
 def _ref_result(gate, ref):
     state = _bad_ref(ref)
-    clause = _clause(f"{gate}.reference", [f"cells.{gate}.reps"],
+    clause = _clause(f"{gate}.reference", [],
                      "reference is FORMED", ref, "FORMED", ERROR)
     return {"verdict": state, "clauses": [clause], "retest_triggered": False,
             "reasons": [f"reference_not_formed:{state}"]}
@@ -248,7 +249,7 @@ def _g1_bar(spec, filter_ctx, ref, reps):
         # G1b and G2, which propagate the reference state (RIG_BLOCKED or
         # INCOMPLETE) through `_ref_result` per §1.5.
         state = _bad_ref(ref)
-        clauses.append(_clause("G1.reference", ["cells.G1.reps"],
+        clauses.append(_clause("G1.reference", [],
                                "reference is FORMED", ref,
                                "FORMED", ERROR))
         reasons.append(f"reference_not_formed:{state}")
@@ -354,23 +355,52 @@ def eval_g1b(cell, reps, ref, calib, spec):
 def _l1_exemption(spec, cell):
     """The pre-registered L1 exemption for this cell, if any.
 
-    v8.4's `l1_exempt_cells` is empty; an entry is either the config_key
-    string or a mapping carrying the designed capture (`N_design` and
-    `Sigma_design_mb`).  A bare string means the designed capture is not
-    quantified, so only a present, positive counter can confirm it.
+    v8.4's `l1_exempt_cells` is empty.  An entry is a mapping carrying the
+    designed capture (`k_cmd`, `N_design` and `Sigma_design_mb`, with `R_cell`
+    optional); a bare config string is not an exemption and is ignored.
     """
     config = _cell(cell, "config_key")
     for entry in spec.resolve("cells.G2.l1_exempt_cells") or []:
-        if isinstance(entry, dict):
-            if entry.get("config_key") == config or entry.get("cell") == config:
-                return entry
-        elif entry == config:
-            return {}
+        if isinstance(entry, dict) and (
+                entry.get("config_key") == config
+                or entry.get("cell") == config):
+            return entry
     return None
 
 
-def _l1_counters_confirm(exempt, ferro, spec, reasons):
+def _l1_designed_exceeds(exempt, calib, spec, reasons):
+    """The designed-cost inequality from `cells.G2.l1_scope_rule`.
+
+    t_c_ms*k_cmd*(1+R_cell) + t_e_ms*N_design + t_b_ms_per_mb*Sigma_design_mb
+        > valkey_fork_min_ms + fork_slack_ms
+    with the R8 rates and the run's Valkey fork_min from `calib`; designed
+    values, never per-rep maxima.
+    """
+    try:
+        n_design = exempt["N_design"]
+        sigma_design = exempt["Sigma_design_mb"]
+        k_cmd = exempt["k_cmd"]
+        r_cell = exempt.get("R_cell", 0)
+        t_c = calib["t_c_ms"]
+        t_e = calib["t_e_ms"]
+        t_b = calib["t_b_ms_per_mb"]
+        fork_min = calib["valkey_fork_min_ms"]
+        designed = (t_c * k_cmd * (1 + r_cell) + t_e * n_design
+                    + t_b * sigma_design)
+        slack = spec.raw("variables.fork_slack_ms.value")
+        return designed > fork_min + slack
+    except (KeyError, TypeError):
+        reasons.append("missing:l1_design")
+        return False
+
+
+def _l1_counters_confirm(exempt, ferro, reasons):
     """Every rep must show the designed capture counters (l1_scope_rule)."""
+    n_design = exempt.get("N_design")
+    sigma_design = exempt.get("Sigma_design_mb")
+    if n_design is None or sigma_design is None:
+        reasons.append("missing:l1_design")
+        return False
     for rep in ferro:
         try:
             entries = _get(_phase(rep, "A"),
@@ -380,21 +410,8 @@ def _l1_counters_confirm(exempt, ferro, spec, reasons):
         except _Missing as exc:
             reasons.append(f"missing:{exc.path}")
             return False
-        n_design = exempt.get("N_design")
-        if n_design is None:
-            if entries <= 0:
-                return False
-        elif entries < n_design:
+        if entries < n_design or capture < sigma_design * _MIB:
             return False
-        sigma_design = exempt.get("Sigma_design_mb")
-        if sigma_design is None:
-            if capture <= 0:
-                return False
-        else:
-            mib = (spec.num("cells.G4.l2_fixed_mib")
-                   / spec.raw("cells.G4.l2_fixed_mib"))
-            if capture < sigma_design * mib:
-                return False
     return True
 
 
@@ -406,19 +423,22 @@ def eval_g2(cell, reps, ref, calib, spec):
     threshold = _ms(spec, "cells.G2.threshold_ms_over_valkey")
     fw_threshold = _ms(spec, "cells.G2.first_write_threshold_ms_over_fork")
     planned = spec.raw("cells.G2.reps")
-    ferro = _build_reps(reps, cell)
+    ferro = [rep for rep in _build_reps(reps, cell)
+             if _purpose(rep) in TIMED_PURPOSES]
     if len(ferro) != planned:
         clauses.append(_clause(
             "G2.rep_count", ["cells.G2.reps"],
             "len(ferrokv reps) == reps", len(ferro), planned, ERROR))
         reasons.append(f"rep_count:{len(ferro)}")
     exempt = _l1_exemption(spec, cell)
-    if exempt is not None and _l1_counters_confirm(exempt, ferro, spec, reasons):
+    if exempt is not None \
+            and _l1_designed_exceeds(exempt, calib, spec, reasons) \
+            and _l1_counters_confirm(exempt, ferro, reasons):
         clauses.append(_clause(
             "G2.l1_scope",
-            ["cells.G2.l1_exempt_cells", "cells.G2.l1_scope_rule"],
-            "exempt cell: every rep confirms the designed capture", True,
-            True, NI))
+            ["cells.G2.l1_exempt_cells", "variables.fork_slack_ms.value"],
+            "exempt cell: designed cost > fork_min + slack and every rep "
+            "confirms the designed capture", True, True, NI))
         return _result(clauses, reasons=reasons)
     max_ok = True
     fw_ok = True
@@ -557,7 +577,8 @@ def eval_g4(cell, reps, ref, calib, spec):
     clauses = []
     reasons = []
     planned = spec.raw("cells.G4.reps")
-    ferro = _build_reps(reps, cell)
+    ferro = [rep for rep in _build_reps(reps, cell)
+             if _purpose(rep) in TIMED_PURPOSES]
     if len(ferro) != planned:
         clauses.append(_clause(
             "G4.rep_count", ["cells.G4.reps"],
@@ -568,7 +589,6 @@ def eval_g4(cell, reps, ref, calib, spec):
     inputs = list(spec.resolve("cells.G4.inputs_required"))
     entry_inputs = ("snapshot_last_attached_entries",
                     "snapshot_clone_entries_copied")
-    spec.num("cells.G4.drain_ratio")
     drain_ok = True
     drain_error = False
     required_ok = True
@@ -688,7 +708,7 @@ def eval_g4(cell, reps, ref, calib, spec):
         "the four §1.3 counters are present", required_ok, True,
         True if required_ok else ERROR))
     clauses.append(_clause(
-        "G4.drain", ["cells.G4.drain_ratio"],
+        "G4.drain", [],
         "drain_end_reason == drained", drain_ok, "drained",
         ERROR if drain_error else drain_ok))
     clauses.append(_clause(
@@ -703,7 +723,7 @@ def eval_g4(cell, reps, ref, calib, spec):
         f"via slack: {via_slack})", rss_lhs, rss_rhs,
         _g4_pass(rss_error, rss_ni, rss_ok)))
     clauses.append(_clause(
-        "G4.entries_copied", ["cells.G4.entries_copied_pass"],
+        "G4.entries_copied", [],
         "entries_copied <= attached_entries (write-free: == and == N*K)",
         entries_ok, True,
         _g4_pass(entries_error, entries_ni, entries_ok)))
@@ -725,13 +745,13 @@ def _g10_rep_clauses(rep, spec, load=None, row=None):
     voided = set(rep.get("class", {}).get("voided_clauses", []))
     worked = False
     for phase in rep.get("phases", []):
-        fields = phase.get("info_post", {}).get("fields", {})
+        fields = (phase.get("info_post") or {}).get("fields") or {}
         if fields.get("snapshot_clone_done_us", 0) > 0 \
                 or fields.get("snapshot_pump_calls", 0) > 0:
             worked = True
     if not worked:
         clauses.append(_clause(
-            "G10.save_work", ["cells.G10.clauses"],
+            "G10.save_work", [],
             "the rep ran a save that copied", 0, 1, ERROR))
         reasons.append("no_save_work")
         return clauses, reasons
@@ -750,10 +770,6 @@ def _g10_rep_clauses(rep, spec, load=None, row=None):
                 "G10.step", ["cells.G10.invariant_max_us"],
                 "ceiling_us + copy_step_max_us <= invariant_max_us",
                 None, None, ERROR))
-            continue
-        done = fields.get("snapshot_clone_done_us", 0)
-        pumps = fields.get("snapshot_pump_calls", 0)
-        if not (done > 0 or pumps > 0):
             continue
         if "G10.step" not in voided:
             clauses.append(_clause(
@@ -801,7 +817,7 @@ def eval_g10(cell, reps, ref, calib, spec):
         else [rep for rep in reps if _engine(rep) in FERRO]
     if not requested:
         clauses.append(_clause(
-            "G10.rep_count", ["cells.G10.reps"],
+            "G10.rep_count", [],
             "at least one FerroKV rep", 0, 1, ERROR))
         reasons.append("rep_count:0")
     for rep in requested:
@@ -811,7 +827,7 @@ def eval_g10(cell, reps, ref, calib, spec):
         reasons.extend(added_reasons)
     if _cell(cell, "row") == "R4":
         clauses.append(_clause(
-            "G10.wire", ["cells.G10.clauses.wire", "cells.G10.wire_ops.pass"],
+            "G10.wire", [],
             "R4 wire ops are measured and gated", None, None, NI))
     return _result(clauses, reasons=reasons)
 
@@ -828,7 +844,7 @@ def g10_invariant_all_reps(reps, spec):
     ferro = [rep for rep in reps if _engine(rep) in FERRO]
     if not ferro:
         clauses.append(_clause(
-            "G10.rep_count", ["cells.G10.reps"],
+            "G10.rep_count", [],
             "at least one FerroKV rep", 0, 1, ERROR))
         reasons.append("rep_count:0")
     for rep in ferro:
@@ -841,24 +857,44 @@ def g10_invariant_all_reps(reps, spec):
 def eval_g12(cell, reps, ref, calib, spec):
     clauses = []
     reasons = []
-    timed = [rep for rep in _build_reps(reps, cell)
-             if _purpose(rep) != "write_free"]
-    wf = [rep for rep in reps if _purpose(rep) == "write_free"]
     planned = spec.raw("cells.G12.reps")
+    build_reps = _build_reps(reps, cell)
+    timed = []
+    unknown = []
+    for rep in build_reps:
+        purpose = _purpose(rep)
+        if purpose in TIMED_PURPOSES:
+            timed.append(rep)
+        elif purpose == "write_free":
+            pass
+        else:
+            unknown.append(purpose)
     if len(timed) != planned:
         clauses.append(_clause(
             "G12.rep_count", ["cells.G12.reps"],
             "len(cell build timed reps) == reps", len(timed), planned, ERROR))
         reasons.append(f"rep_count:{len(timed)}")
+    if unknown:
+        clauses.append(_clause(
+            "G12.purpose", [],
+            "every cell-build rep has a known purpose", sorted(set(unknown)),
+            list(TIMED_PURPOSES), ERROR))
+        reasons.append("unknown_purpose")
     check_ok = True
     check_error = False
     load_ok = True
     load_error = False
     dumps = 0
-    for rep in reps:
-        for phase in rep.get("phases", []):
+    for rep in timed:
+        phases = rep.get("phases", [])
+        if not phases:
+            reasons.append("missing:dump")
+            check_error = load_error = True
+        for phase in phases:
             dump = phase.get("dump")
             if not isinstance(dump, dict):
+                reasons.append("missing:dump")
+                check_error = load_error = True
                 continue
             dumps += 1
             try:
@@ -878,18 +914,19 @@ def eval_g12(cell, reps, ref, calib, spec):
                 load_error = True
     if not dumps:
         clauses.append(_clause(
-            "G12.dump_present", ["cells.G12.pass"],
-            "at least one dump is present", 0, 1, ERROR))
+            "G12.dump_present", [],
+            "at least one timed dump is present", 0, 1, ERROR))
         reasons.append("missing:dump")
     clauses.append(_clause(
-        "G12.check_rdb", ["cells.G12.pass"],
+        "G12.check_rdb", [],
         "valkey-check-rdb rc == 0 for every dump", check_ok, True,
         ERROR if check_error or not dumps else check_ok))
     clauses.append(_clause(
-        "G12.valkey_load", ["cells.G12.pass", "cells.G12.key_count"],
+        "G12.valkey_load", [],
         "valkey_load rc == 0 and dbsize == expected_dbsize", load_ok, True,
-        ERROR if load_error else load_ok))
+        ERROR if load_error or not dumps else load_ok))
     if spec.bool("cells.G12.write_free_rep_per_R1_config"):
+        wf = [rep for rep in build_reps if _purpose(rep) == "write_free"]
         if not wf:
             clauses.append(_clause(
                 "G12.digest", ["cells.G12.write_free_rep_per_R1_config"],
@@ -909,14 +946,7 @@ def eval_g12(cell, reps, ref, calib, spec):
                 return _result(clauses, reasons=reasons)
             if not HEX40.fullmatch(reference):
                 format_ok = False
-            ferro_wf = [rep for rep in wf if _engine(rep) in FERRO]
-            if not ferro_wf:
-                clauses.append(_clause(
-                    "G12.digest", ["cells.G12.write_free_rep_per_R1_config"],
-                    "a FerroKV write-free rep is present", 0, 1, ERROR))
-                reasons.append("missing:ferro_write_free_rep")
-                return _result(clauses, reasons=reasons)
-            for rep in ferro_wf:
+            for rep in wf:
                 try:
                     pre = _get(_phase(rep, "writefree"), "digest_pre")
                     dumped = _get(_phase(rep, "writefree"), "digest_dump")
