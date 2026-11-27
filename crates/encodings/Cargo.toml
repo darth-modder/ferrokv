@@ -24,3 +24,13 @@ alloc-acct = { path = "../alloc-acct" }
 
 [dev-dependencies]
 proptest = "1.7"
+
+# The G2b bench counts the capture's page faults on Windows with
+# GetProcessMemoryInfo. `windows-sys` is already in the workspace dependency tree;
+# this is a target-specific dev-dependency only (no new crates.io crate).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

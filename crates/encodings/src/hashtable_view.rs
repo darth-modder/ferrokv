@@ -11206,6 +11206,95 @@ mod tests {
         Some((coeff, r2))
     }
 
+    /// Invert a 3x3 matrix by Gauss-Jordan with partial pivoting. `None` when the
+    /// design is rank-deficient.
+    fn bn_inv3(mut a: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+        let mut inv = [[0.0f64; 3]; 3];
+        for (i, row) in inv.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        for col in 0..3 {
+            let mut piv = col;
+            for r in (col + 1)..3 {
+                if a[r][col].abs() > a[piv][col].abs() {
+                    piv = r;
+                }
+            }
+            if a[piv][col].abs() < 1e-12 {
+                return None;
+            }
+            a.swap(col, piv);
+            inv.swap(col, piv);
+            let d = a[col][col];
+            for v in &mut a[col] {
+                *v /= d;
+            }
+            for v in &mut inv[col] {
+                *v /= d;
+            }
+            for r in 0..3 {
+                if r == col {
+                    continue;
+                }
+                let f = a[r][col];
+                for c in 0..3 {
+                    a[r][c] -= f * a[col][c];
+                    inv[r][c] -= f * inv[col][c];
+                }
+            }
+        }
+        Some(inv)
+    }
+
+    /// OLS for `y = a + t_c*K + t_e*N`, returning `(coeff, r2, coeff_se)`. The
+    /// standard error is `sqrt(SS_res/(n-3) * (X'X)^-1_ii)`; it is published for
+    /// `t_c` and `t_e` so the rig can see how loosely the rate is identified.
+    fn bn_ols3_full(points: &[(f64, f64, f64)]) -> Option<([f64; 3], f64, [f64; 3])> {
+        if points.len() < 4 {
+            return None;
+        }
+        let mut xtx = [[0.0f64; 3]; 3];
+        let mut xty = [0.0f64; 3];
+        for &(k, n, y) in points {
+            let x = [1.0, k, n];
+            for i in 0..3 {
+                for j in 0..3 {
+                    xtx[i][j] += x[i] * x[j];
+                }
+                xty[i] += x[i] * y;
+            }
+        }
+        let inv = bn_inv3(xtx)?;
+        let mut coeff = [0.0f64; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                coeff[i] += inv[i][j] * xty[j];
+            }
+        }
+        let ybar = points.iter().map(|p| p.2).sum::<f64>() / points.len() as f64;
+        let ss_tot: f64 = points.iter().map(|p| (p.2 - ybar).powi(2)).sum();
+        let ss_res: f64 = points
+            .iter()
+            .map(|p| {
+                let (k, n, y) = *p;
+                (y - (coeff[0] + coeff[1] * k + coeff[2] * n)).powi(2)
+            })
+            .sum();
+        let r2 = if ss_tot == 0.0 {
+            1.0
+        } else {
+            1.0 - ss_res / ss_tot
+        };
+        let dof = points.len() as f64 - 3.0;
+        let var = if dof > 0.0 { ss_res / dof } else { f64::NAN };
+        let se = [
+            (var * inv[0][0]).sqrt(),
+            (var * inv[1][1]).sqrt(),
+            (var * inv[2][2]).sqrt(),
+        ];
+        Some((coeff, r2, se))
+    }
+
     /// Per-axis half-slope ratio (v8.1): split at the median of `axis`, fit the full
     /// model on each half, compare the `coeff` coefficient.
     fn bn_half_slope_ratio(points: &[(f64, f64, f64)], axis: usize, coeff: usize) -> Option<f64> {
@@ -11329,6 +11418,27 @@ mod tests {
         measured.is_finite() && measured >= lo && measured <= hi
     }
 
+    /// Per-point guard (Opus 4e-2b §B1): for K >= 16 the measured mean chain
+    /// length must be within 10 % of the design's K*L entries. Below K = 16 the
+    /// capture is too small for a 10 % bound to be meaningful, so it is skipped.
+    fn bn_point_chain_verified(mean_n: f64, k: usize, l: usize) -> bool {
+        if k < 16 {
+            return true;
+        }
+        let target = (k * l) as f64;
+        mean_n.is_finite() && target > 0.0 && ((mean_n - target).abs() / target) <= 0.10
+    }
+
+    // The G2b ladders this bench is written for (gate-spec v8.3). The run functions
+    // check the ladder they read from the spec against these, and
+    // `g2b_ladders_match_the_gate_spec` reads the spec file independently and checks
+    // it against the same values. This replaces the old self-comparing asserts.
+    const G2B_HUGE_MIB: &[usize] = &[4, 8, 16];
+    const G2B_BYTE_MB: &[usize] = &[2, 4, 8, 16];
+    const G2B_SIGMA_MIB: &[usize] = &[16, 8, 4];
+    const G2B_DIRECT_K: &[usize] = &[1, 10, 100, 1000];
+    const G2B_DIRECT_MID: &[bool] = &[false, true];
+
     /// The rate-fit validity decision for `time = a + t_c*K + t_e*N` (Fable batch
     /// 2026-11-26 §4). Extracted so the three addendum rules have deterministic
     /// unit-test REDs.
@@ -11418,6 +11528,138 @@ mod tests {
             reason(0.5, 0.0001, false),
             "chain_length_unverified",
             "an unverified chain length must invalidate the fit"
+        );
+    }
+
+    #[test]
+    fn g2b_page_size_follows_thp() {
+        // The sysfs line brackets the selected policy.
+        assert_eq!(
+            bn_page_size_for_thp(bn_thp_selected("always [madvise] never\n")),
+            BN_PAGE_SIZE_4K
+        );
+        assert_eq!(
+            bn_page_size_for_thp(bn_thp_selected("[always] madvise never\n")),
+            BN_PAGE_SIZE_2M,
+            "THP=always must use 2 MiB pages"
+        );
+        assert_eq!(
+            bn_page_size_for_thp(bn_thp_selected("always madvise [never]\n")),
+            BN_PAGE_SIZE_4K
+        );
+        assert_eq!(
+            bn_page_size_for_thp(bn_thp_selected("[always] madvise [never]\n")),
+            BN_PAGE_SIZE_2M
+        );
+    }
+
+    #[test]
+    fn g2b_point_chain_verified() {
+        // K >= 16: the measured mean N must be within 10 % of K*L.
+        assert!(bn_point_chain_verified(16.0 * 8.0, 16, 8));
+        assert!(bn_point_chain_verified((16.0 * 8.0) * 1.09, 16, 8));
+        assert!(
+            !bn_point_chain_verified((16.0 * 8.0) * 1.11, 16, 8),
+            "a mean N 11% off K*L must be unverified"
+        );
+        assert!(!bn_point_chain_verified((16.0 * 8.0) * 0.89, 16, 8)); // K < 16 is not gated.
+        assert!(bn_point_chain_verified(999.0, 15, 8));
+    }
+
+    #[test]
+    fn g2b_coefficient_standard_errors() {
+        // An exact plane has zero residual variance, so every SE is zero.
+        let mut exact = Vec::new();
+        for &l in &[8.0f64, 17.0, 34.0] {
+            for &k in &[1.0f64, 4.0, 16.0, 64.0] {
+                exact.push((k, l * k, 1.0 + 0.5 * k + 0.001 * (l * k)));
+            }
+        }
+        let (_, r2, se) = bn_ols3_full(&exact).expect("exact fit");
+        assert!((r2 - 1.0).abs() < 1e-12, "the exact plane has R² = 1");
+        assert!(
+            se.iter().all(|s| *s < 1e-9),
+            "exact fit has zero SE: {se:?}"
+        );
+
+        // One perturbed point gives a positive residual variance and SEs.
+        let mut noisy = exact.clone();
+        noisy[5].2 += 0.25;
+        let (_, r2n, sen) = bn_ols3_full(&noisy).expect("noisy fit");
+        assert!(r2n < 1.0, "the perturbed plane has R² < 1");
+        assert!(
+            sen[1] > 0.0 && sen[1].is_finite(),
+            "t_c SE is positive and finite: {sen:?}"
+        );
+        assert!(
+            sen[2] > 0.0 && sen[2].is_finite(),
+            "t_e SE is positive and finite: {sen:?}"
+        );
+    }
+
+    #[test]
+    fn g2b_warm_freshness_publication() {
+        // A host that cannot count faults never publishes warm as valid.
+        assert_eq!(
+            bn_warm_publication(None, 2.0),
+            (false, "freshness_unverified"),
+            "an unverified warm capture must not be published as valid"
+        );
+        // A measured, actually warm capture is valid.
+        assert_eq!(
+            bn_warm_publication(Some(&[0.0, 0.0, 1.0]), 2.0),
+            (true, "ok")
+        );
+        // A measured capture that faulted its pages is not warm; never publish it.
+        assert_eq!(
+            bn_warm_publication(Some(&[0.0, 1025.0]), 51.2),
+            (false, "warm_not_fresh")
+        );
+    }
+
+    fn bn_test_spec_path() -> Option<String> {
+        if let Some(p) = bn_env("ADR10_SPEC") {
+            return Some(p);
+        }
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../artifacts/adr-0010/c/step4/gate-spec.md");
+        p.exists().then(|| p.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn g2b_ladders_match_the_gate_spec() {
+        let Some(path) = bn_test_spec_path() else {
+            eprintln!(
+                "g2b_ladders_match_the_gate_spec: no gate spec (set ADR10_SPEC or run in the \
+                 rig checkout); skipped"
+            );
+            return;
+        };
+        let spec = bn_spec(&path);
+        assert_eq!(
+            bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.huge.mib"),
+            G2B_HUGE_MIB,
+            "the gate spec's huge ladder is the bench's huge ladder"
+        );
+        assert_eq!(
+            bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.bytes.mb"),
+            G2B_BYTE_MB,
+            "the gate spec's byte ladder is the bench's byte ladder"
+        );
+        assert_eq!(
+            bn_spec_usize_list(&spec, "cells.G2b.two_chain.sigma_mib"),
+            G2B_SIGMA_MIB,
+            "the gate spec's two_chain ladder is the bench's sigma ladder"
+        );
+        assert_eq!(
+            bn_spec_usize_list(&spec, "cells.G2b.direct_checks.k_fields"),
+            G2B_DIRECT_K,
+            "the gate spec's direct k levels are the bench's k levels"
+        );
+        assert_eq!(
+            bn_spec_bool_list(&spec, "cells.G2b.direct_checks.mid_rehash"),
+            G2B_DIRECT_MID,
+            "the gate spec's mid-rehash levels are the bench's levels"
         );
     }
 
@@ -11522,6 +11764,7 @@ mod tests {
         reps: usize,
     ) -> BnRateFit {
         const L_VALUES: [usize; 3] = [8, 17, 34];
+        let allocator_mode = bn_section_cold();
         let factor = bn_spec_f64(spec, "cells.G2b.fit_validity.table_llc_factor_min");
         let target_bytes = (factor as u64).saturating_mul(llc_bytes);
         let entry_bytes = shape.entry_bytes().max(1) as u64;
@@ -11532,6 +11775,7 @@ mod tests {
         let mut cells: Vec<(f64, f64, f64, f64)> = Vec::new(); // (L, K, median N, median ms)
         let mut by_l: BTreeMap<usize, Vec<(f64, f64, f64)>> = BTreeMap::new();
         let mut chains_ok = true;
+        let mut point_chains_ok = true;
         let mut n_lo = f64::INFINITY;
         let mut n_hi = 0.0f64;
 
@@ -11595,6 +11839,11 @@ mod tests {
                         wall.as_secs_f64() * 1000.0
                     ));
                 }
+                // Opus 4e-2b §B1: for K >= 16 the measured mean N must be within
+                // 10 % of the design's K*L, or the chain length collapsed.
+                let mean_n = ns.iter().sum::<f64>() / ns.len().max(1) as f64;
+                let point_ok = bn_point_chain_verified(mean_n, k, l);
+                point_chains_ok &= point_ok;
                 let median_n = bn_median(ns);
                 let median_ms = bn_median(mss);
                 // The design's N is the nominal sum of the K chain lengths, N = L*K
@@ -11615,15 +11864,25 @@ mod tests {
             unsafe { hashtable_release(ht) };
         }
 
+        chains_ok &= point_chains_ok;
+
         let fit_points: Vec<(f64, f64, f64)> = cells.iter().map(|c| (c.1, c.2, c.3)).collect();
-        let fit = bn_ols3(&fit_points);
+        let fit = bn_ols3_full(&fit_points);
         let r2_min = bn_spec_f64(spec, "cells.G2b.fit_validity.r2_min");
         let intercept_min = bn_spec_f64(spec, "cells.G2b.fit_validity.intercept_min_ms");
         let ratio_max = bn_spec_f64(spec, "cells.G2b.fit_validity.half_slope_ratio_max");
-        let (a, t_c, t_e, r2) = match fit {
-            Some((coeff, r2)) => (Some(coeff[0]), Some(coeff[1]), Some(coeff[2]), Some(r2)),
-            None => (None, None, None, None),
+        let (a, t_c, t_e, r2, se) = match fit {
+            Some((coeff, r2, se)) => (
+                Some(coeff[0]),
+                Some(coeff[1]),
+                Some(coeff[2]),
+                Some(r2),
+                Some(se),
+            ),
+            None => (None, None, None, None, None),
         };
+        let t_c_se = se.map(|s| s[1]);
+        let t_e_se = se.map(|s| s[2]);
         let cond = bn_condition_number(&fit_points);
         let hs_k = bn_half_slope_ratio(&fit_points, 0, 1);
         let hs_n = bn_half_slope_ratio(&fit_points, 1, 2);
@@ -11652,13 +11911,15 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let json = format!(
-            "{{\"shape\":\"{}\",\"method\":\"2d_K_L\",\"table_llc_factor\":{factor:.3},\"tables\":[{}],\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"r2\":{},\"condition_number\":{},\"condition_number_def\":\"standardised_centred_unit_norm_[1,K,N]\",\"chain_length_verified\":{chains_ok},\"half_slope_ratio_K\":{},\"half_slope_ratio_N\":{},\"half_slope_ratio_K_by_L\":[{}],\"valid\":{valid},\"reason\":\"{}\"}}}}",
+            "{{\"shape\":\"{}\",\"method\":\"2d_K_L\",\"table_llc_factor\":{factor:.3},\"allocator_mode\":\"{allocator_mode}\",\"tables\":[{}],\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"t_c_se_ms\":{},\"t_e_se_ms\":{},\"r2\":{},\"condition_number\":{},\"condition_number_def\":\"standardised_centred_unit_norm_[1,K,N]\",\"chain_length_verified\":{chains_ok},\"point_chains_verified\":{point_chains_ok},\"half_slope_ratio_K\":{},\"half_slope_ratio_N\":{},\"half_slope_ratio_K_by_L\":[{}],\"valid\":{valid},\"reason\":\"{}\"}}}}",
             shape.name(),
             tables_json.join(","),
             raw_points.join(","),
             bn_opt(a),
             bn_opt(t_c),
             bn_opt(t_e),
+            bn_opt(t_c_se),
+            bn_opt(t_e_se),
             bn_opt(r2),
             bn_opt(cond),
             bn_opt(hs_k),
@@ -11687,6 +11948,7 @@ mod tests {
         rate: &BnRateFit,
         reps: usize,
     ) -> String {
+        let allocator_mode = bn_section_cold();
         let factor = bn_spec_f64(spec, "cells.G2b.fit_validity.table_llc_factor_min");
         let target_bytes = (factor as u64).saturating_mul(llc_bytes);
         let entry_bytes = shape.entry_bytes().max(1) as u64;
@@ -11737,7 +11999,7 @@ mod tests {
             "g2b: the 100 B validation must be predicted (predicted_ms is never null)"
         );
         format!(
-            "{{\"shape\":\"{}\",\"K\":{k},\"N\":{last_n},\"points\":[{}],\"measured_median_ms\":{measured_med:.6},\"predicted_ms\":{},\"fit_valid\":{},\"tolerance_pct\":{tolerance:.3},\"within_tolerance\":{}}}",
+            "{{\"shape\":\"{}\",\"K\":{k},\"N\":{last_n},\"allocator_mode\":\"{allocator_mode}\",\"points\":[{}],\"measured_median_ms\":{measured_med:.6},\"predicted_ms\":{},\"fit_valid\":{},\"tolerance_pct\":{tolerance:.3},\"within_tolerance\":{}}}",
             shape.name(),
             json_points.join(","),
             bn_opt(predicted),
@@ -11771,10 +12033,11 @@ mod tests {
         );
         let targets: Vec<f64> = spec_targets.iter().map(|&t| t as f64).collect();
         assert_eq!(
-            spec_targets.len(),
-            targets.len(),
+            spec_targets, G2B_BYTE_MB,
             "g2b: byte targets follow the gate spec"
         );
+        let (page_size, _thp) = bn_page_size_used();
+        let allocator_mode = bn_section_cold();
         let shape = BnShape::Bytes64k;
         let buckets = 32usize;
         let entry = shape.entry_bytes() as f64;
@@ -11789,6 +12052,7 @@ mod tests {
         let mut raw: Vec<(f64, f64)> = Vec::new();
         let mut med_points: Vec<(f64, f64)> = Vec::new();
         let mut json_points = Vec::new();
+        let mut cold_checks: Vec<(f64, u64)> = Vec::new();
         let rng = 0x0ad1_0004_0000_0000u64;
         for &target in &targets {
             let k = ((target / mean_chain_mb).round() as usize).clamp(1, populated.len());
@@ -11801,8 +12065,13 @@ mod tests {
                     .iter()
                     .map(|&b| counts[b] * shape.entry_bytes())
                     .sum();
+                let faults_before = bn_minor_faults();
                 let (_b2, us, _wall) =
                     unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
+                let faults_after = bn_minor_faults();
+                if let Some((b, a)) = faults_before.zip(faults_after) {
+                    cold_checks.push((a.saturating_sub(b) as f64, bytes as u64));
+                }
                 let ms = us as f64 / 1000.0;
                 let mb = bytes as f64 / (1024.0 * 1024.0);
                 raw.push((mb, ms));
@@ -11815,6 +12084,13 @@ mod tests {
             med_points.push((bn_median(mbs), bn_median(mss)));
         }
         unsafe { hashtable_release(ht) };
+        for &(faults, bytes) in &cold_checks {
+            assert!(
+                bn_cold_fresh(faults, bytes, page_size),
+                "g2b byte sweep: every rep must fault its fresh pages (minor faults {faults} for {bytes} B, page size {page_size})"
+            );
+        }
+        let freshness_verified = !cold_checks.is_empty();
         let fit = bn_linear(&med_points);
         let r2_min = bn_spec_f64(spec, "cells.G2b.fit_validity.r2_min");
         let intercept_min = bn_spec_f64(spec, "cells.G2b.fit_validity.intercept_min_ms");
@@ -11838,7 +12114,7 @@ mod tests {
         };
         let valid = reason == "ok";
         let json = format!(
-            "{{\"entry_kib\":{entry_kib},\"targets_mb\":[{}],\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_b_ms_per_mb\":{},\"r2\":{},\"half_slope_ratio_B\":{},\"valid\":{valid},\"reason\":\"{}\"}}}}",
+            "{{\"entry_kib\":{entry_kib},\"targets_mb\":[{}],\"allocator_mode\":\"{allocator_mode}\",\"freshness_verified\":{freshness_verified},\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_b_ms_per_mb\":{},\"r2\":{},\"half_slope_ratio_B\":{},\"valid\":{valid},\"reason\":\"{}\"}}}}",
             spec_targets
                 .iter()
                 .map(|t| t.to_string())
@@ -11861,6 +12137,86 @@ mod tests {
 
     // --- G2b: single-entry captures -----------------------------------------------------
 
+    // --- host page size and freshness (gate-spec common.host_fresh_copy_probe) ---------
+
+    const BN_PAGE_SIZE_4K: u64 = 4096;
+    const BN_PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
+
+    /// The selected THP policy from a `/sys/kernel/mm/transparent_hugepage/enabled`
+    /// line such as `always [madvise] never`. The bracketed token is the current
+    /// policy; an unparseable line is returned trimmed so it never matches `always`.
+    fn bn_thp_selected(raw: &str) -> &str {
+        for tok in raw.split_whitespace() {
+            if let Some(inner) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                return inner;
+            }
+        }
+        raw.trim()
+    }
+
+    /// The spec rule: 2 MiB pages when THP is `always`, else 4 KiB.
+    fn bn_page_size_for_thp(selected: &str) -> u64 {
+        if selected == "always" {
+            BN_PAGE_SIZE_2M
+        } else {
+            BN_PAGE_SIZE_4K
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn bn_host_thp() -> Option<String> {
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .ok()
+            .map(|raw| bn_thp_selected(&raw).to_string())
+    }
+
+    #[cfg(miri)]
+    fn bn_host_thp() -> Option<String> {
+        None
+    }
+
+    /// `(page_size, thp)` for this host. Non-Linux hosts (including Windows) have no
+    /// sysfs entry and always use 4 KiB, as the spec requires.
+    fn bn_page_size_used() -> (u64, Option<String>) {
+        match bn_host_thp() {
+            Some(state) => (bn_page_size_for_thp(&state), Some(state)),
+            None => (BN_PAGE_SIZE_4K, None),
+        }
+    }
+
+    /// A cold rep faulted at least `0.95 x s/page_size` pages.
+    fn bn_cold_fresh(fault_delta: f64, bytes: u64, page_size: u64) -> bool {
+        if page_size == 0 {
+            return false;
+        }
+        let pages = bytes as f64 / page_size as f64;
+        fault_delta.is_finite() && fault_delta >= 0.95 * pages
+    }
+
+    /// A warm rep may fault at most 5 % of the pages (at least two, for noise).
+    fn bn_warm_max_faults(bytes: u64, page_size: u64) -> f64 {
+        if page_size == 0 {
+            return 2.0;
+        }
+        let pages = bytes as f64 / page_size as f64;
+        (0.05 * pages).max(2.0)
+    }
+
+    /// Publication rule for a warm capture: never publish an unverified warm as
+    /// valid. `None` means the host could not count faults (e.g. the Windows FFI
+    /// failed), so warm is `{value: null, valid: false, reason: "freshness_unverified"}`.
+    fn bn_warm_publication(faults: Option<&[f64]>, max_allowed: f64) -> (bool, &'static str) {
+        match faults {
+            None => (false, "freshness_unverified"),
+            Some(fs)
+                if !fs.is_empty() && fs.iter().cloned().fold(0.0_f64, f64::max) <= max_allowed =>
+            {
+                (true, "ok")
+            }
+            Some(_) => (false, "warm_not_fresh"),
+        }
+    }
+
     /// glibc `mallopt`, used only by the bench to make the cold path allocate fresh
     /// mmap-backed memory and the warm path reuse freed heap pages (ruling 3). On
     /// other platforms it is a no-op and the fault assertion is skipped.
@@ -11877,6 +12233,11 @@ mod tests {
     fn bn_mallopt(_param: i32, _value: i32) {}
 
     // glibc constants: M_TRIM_THRESHOLD = -1, M_MMAP_THRESHOLD = -3.
+    // glibc's built-in defaults; restored after the huge section so the bench's
+    // process-global allocator state never leaks into a later section.
+    const BN_MMAP_THRESHOLD_DEFAULT: i32 = 128 * 1024;
+    const BN_TRIM_THRESHOLD_DEFAULT: i32 = 128 * 1024;
+
     fn bn_alloc_cold() {
         // Every allocation >= 64 KiB is a fresh mmap; disabling the dynamic
         // threshold keeps it that way across reps.
@@ -11888,6 +12249,29 @@ mod tests {
         // same-size capture can reuse the pages the discarded one touched.
         bn_mallopt(-3, 64 * 1024 * 1024);
         bn_mallopt(-1, 256 * 1024 * 1024);
+    }
+
+    /// Restore glibc's default mmap/trim thresholds. Called after the huge section.
+    fn bn_alloc_default() {
+        bn_mallopt(-3, BN_MMAP_THRESHOLD_DEFAULT);
+        bn_mallopt(-1, BN_TRIM_THRESHOLD_DEFAULT);
+    }
+
+    /// Whether `bn_alloc_cold`/`bn_alloc_warm` actually control the allocator.
+    fn bn_mallopt_available() -> bool {
+        cfg!(all(not(miri), target_os = "linux", target_env = "gnu"))
+    }
+
+    /// Every section sets its allocator mode explicitly and records the mode it
+    /// actually got (ruling 3). On hosts without glibc `mallopt` the mode is a
+    /// request, so it is labelled accordingly.
+    fn bn_section_cold() -> &'static str {
+        bn_alloc_cold();
+        if bn_mallopt_available() {
+            "cold"
+        } else {
+            "cold_uncontrolled"
+        }
     }
 
     /// This thread's cumulative minor-fault count on Linux via
@@ -11953,7 +12337,24 @@ mod tests {
         (rc == 0).then_some(usage.ru_minflt.max(0) as u64)
     }
 
-    #[cfg(not(all(not(miri), target_os = "linux")))]
+    /// Windows: the bench thread is single-threaded during the capture, so the
+    /// process-wide `PageFaultCount` is the capture's fault count (gate-spec
+    /// `common.host_fresh_copy_probe.freshness`).
+    #[cfg(all(not(miri), target_os = "windows"))]
+    fn bn_minor_faults() -> Option<u64> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: `counters` is a valid, writable PROCESS_MEMORY_COUNTERS whose
+        // `cb` is its own size.
+        let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        (ok != 0).then_some(counters.PageFaultCount as u64)
+    }
+
+    #[cfg(not(all(not(miri), any(target_os = "linux", target_os = "windows"))))]
     fn bn_minor_faults() -> Option<u64> {
         None
     }
@@ -12009,12 +12410,15 @@ mod tests {
         t_b_huge: Option<f64>,
         valid: bool,
         reason: String,
+        thp: Option<String>,
+        page_size_used: u64,
     }
 
     /// Cold = a fresh mmap-backed destination per capture. Warm = the same process,
     /// after one discarded capture of the same size whose buffer was dropped, so the
     /// allocator holds the freed (already-touched) pages. The minor-fault delta must
-    /// show the difference: ~0 for warm and >= 0.95 * s/4KiB for cold.
+    /// show the difference: ~0 for warm and >= 0.95 * s/page_size for cold, where
+    /// page_size follows the gate-spec THP rule (2 MiB when THP is `always`).
     fn bn_run_huge(
         _spec: &BTreeMap<String, String>,
         reps: usize,
@@ -12022,9 +12426,10 @@ mod tests {
     ) -> BnHugeFit {
         let sizes = spec_sizes.to_vec();
         assert_eq!(
-            sizes, spec_sizes,
+            sizes, G2B_HUGE_MIB,
             "g2b: huge sizes follow the gate spec (never a hard-coded ladder)"
         );
+        let (page_size, thp) = bn_page_size_used();
         let max_mib = sizes
             .iter()
             .copied()
@@ -12056,8 +12461,12 @@ mod tests {
             .collect();
         let mut all_captured = true;
 
+        // Start from glibc's defaults; each phase then sets its mode explicitly.
+        bn_alloc_default();
+
         // Phase 1: every cold capture, before any warm capture leaves a large free
         // chunk in the heap. Cold mode makes each destination a fresh mmap.
+        bn_alloc_cold();
         for (idx, &mib) in order.iter().enumerate() {
             let source = vec![b'h'; mib * 1024 * 1024];
             bn_refuse_low_memory(
@@ -12065,7 +12474,6 @@ mod tests {
                 (2 * source.len()) as u64 + 300 * 1024 * 1024,
             );
             for rep in 0..reps {
-                bn_alloc_cold();
                 let (cb, cms, cf) = bn_capture_huge(&source);
                 all_captured = all_captured && cb > 0;
                 szs[idx].cold.push(cms);
@@ -12082,8 +12490,8 @@ mod tests {
 
         // Phase 2: warm. One discarded capture of the same size touches the pages and
         // drops its buffer; the measured capture then reuses them.
+        bn_alloc_warm();
         for (idx, &mib) in order.iter().enumerate() {
-            bn_alloc_warm();
             let source = vec![b'h'; mib * 1024 * 1024];
             for rep in 0..reps {
                 let (db, _dms, _df) = bn_capture_huge(&source);
@@ -12102,39 +12510,55 @@ mod tests {
             }
         }
 
+        // Do not leave the huge section's thresholds in the process-global allocator
+        // for the rate/byte/two_chain sections (ruling 3).
+        bn_alloc_default();
+
         let mut size_json = Vec::new();
         let mut t_b_huge = None;
         for sz in &szs {
             let mib = sz.mib;
+            let bytes = (mib * 1024 * 1024) as u64;
             let cold_max = sz.cold.iter().cloned().fold(0.0f64, f64::max);
             let warm_med = bn_median(sz.warm.clone());
-            let pages = (mib * 1024 * 1024 / 4096) as f64;
+            let pages = bytes as f64 / page_size as f64;
             let cold_fault_med =
                 (!sz.cold_faults.is_empty()).then(|| bn_median(sz.cold_faults.clone()));
             let warm_fault_med =
                 (!sz.warm_faults.is_empty()).then(|| bn_median(sz.warm_faults.clone()));
-            // Every cold rep must fault its pages; no warm rep may fault them.
             let cold_min = sz.cold_faults.iter().cloned().fold(f64::INFINITY, f64::min);
             let warm_max = sz.warm_faults.iter().cloned().fold(0.0f64, f64::max);
-            if !sz.cold_faults.is_empty() {
+            let freshness_verified = !sz.cold_faults.is_empty();
+            // Every cold rep must fault its fresh pages, when this host can count.
+            if freshness_verified {
                 assert!(
-                    cold_min >= 0.95 * pages,
+                    bn_cold_fresh(cold_min, bytes, page_size),
                     "g2b huge {mib} MiB: every cold capture must fault its fresh pages (min minor faults {cold_min} < {})",
                     0.95 * pages
                 );
             }
-            if !sz.warm_faults.is_empty() {
+            let warm_allowed = bn_warm_max_faults(bytes, page_size);
+            let warm_faults = (!sz.warm_faults.is_empty()).then_some(sz.warm_faults.as_slice());
+            let (warm_valid, warm_reason) = bn_warm_publication(warm_faults, warm_allowed);
+            // Only glibc `mallopt` can force the warm path; elsewhere the heap may
+            // return the pages to the OS, so warm is measured and published but not
+            // asserted. Never publish an unverified warm as valid.
+            if bn_mallopt_available() && warm_faults.is_some() {
                 assert!(
-                    warm_max <= (0.05 * pages).max(2.0),
-                    "g2b huge {mib} MiB: the warm capture must reuse the freed pages (max minor faults {warm_max} > {})",
-                    (0.05 * pages).max(2.0)
+                    warm_max <= warm_allowed,
+                    "g2b huge {mib} MiB: the warm capture must reuse the freed pages (max minor faults {warm_max} > {warm_allowed})"
                 );
             }
+            let warm_value = if warm_valid {
+                bn_opt(Some(warm_med))
+            } else {
+                "null".to_string()
+            };
             if mib == max_mib {
                 t_b_huge = Some(cold_max / mib as f64);
             }
             size_json.push(format!(
-                "{{\"mib\":{mib},\"cold_max_ms\":{cold_max:.6},\"warm_median_ms\":{warm_med:.6},\"cold_minor_faults_median\":{},\"warm_minor_faults_median\":{},\"cold_minor_faults_min\":{},\"warm_minor_faults_max\":{},\"expected_pages\":{pages:.0},\"cold_points\":[{}],\"warm_points\":[{}]}}",
+                "{{\"mib\":{mib},\"cold_max_ms\":{cold_max:.6},\"warm_median_ms\":{warm_med:.6},\"warm\":{{\"value\":{warm_value},\"valid\":{warm_valid},\"reason\":\"{warm_reason}\"}},\"freshness_verified\":{freshness_verified},\"page_size_used\":{page_size},\"cold_minor_faults_median\":{},\"warm_minor_faults_median\":{},\"cold_minor_faults_min\":{},\"warm_minor_faults_max\":{},\"expected_pages\":{pages:.0},\"cold_points\":[{}],\"warm_points\":[{}]}}",
                 bn_opt(cold_fault_med),
                 bn_opt(warm_fault_med),
                 if sz.cold_faults.is_empty() { "null".to_string() } else { format!("{cold_min:.6}") },
@@ -12145,8 +12569,12 @@ mod tests {
         }
         let valid = all_captured && t_b_huge.is_some_and(|t| t > 0.0);
         let reason = if valid { "ok" } else { "no_capture" };
+        let thp_json = match &thp {
+            Some(s) => format!("\"{}\"", bn_json_escape(s)),
+            None => "null".to_string(),
+        };
         let json = format!(
-            "{{\"sizes\":[{}],\"t_b_huge_ms_per_mib\":{},\"valid\":{valid},\"reason\":\"{}\"}}",
+            "{{\"sizes\":[{}],\"t_b_huge_ms_per_mib\":{},\"valid\":{valid},\"reason\":\"{}\",\"allocator_mode\":\"cold_then_warm\",\"thp\":{thp_json},\"page_size_used\":{page_size}}}",
             size_json.join(","),
             bn_opt(t_b_huge),
             bn_json_escape(reason)
@@ -12156,6 +12584,8 @@ mod tests {
             t_b_huge,
             valid,
             reason: reason.to_string(),
+            thp,
+            page_size_used: page_size,
         }
     }
 
@@ -12174,14 +12604,15 @@ mod tests {
     ) -> BnDirect {
         let shape = BnShape::TinyHash;
         let buckets = 2048usize;
+        let allocator_mode = bn_section_cold();
         let k_fields = spec_k.to_vec();
         let mid_rehash = spec_mid.to_vec();
         assert_eq!(
-            k_fields, spec_k,
+            k_fields, G2B_DIRECT_K,
             "g2b: direct k levels follow the gate spec"
         );
         assert_eq!(
-            mid_rehash, spec_mid,
+            mid_rehash, G2B_DIRECT_MID,
             "g2b: direct mid-rehash levels follow the gate spec"
         );
         let mut out = Vec::new();
@@ -12243,7 +12674,7 @@ mod tests {
                     let n = bytes / shape.entry_bytes() as u64;
                     n_values.push(n as f64);
                     out.push(format!(
-                        "{{\"k\":{k},\"mid_rehash\":{mid},\"rep\":{rep},\"K\":{k},\"N\":{n},\"capture_mb\":{:.6},\"capture_ms\":{:.6}}}",
+                        "{{\"k\":{k},\"mid_rehash\":{mid},\"rep\":{rep},\"K\":{k},\"N\":{n},\"allocator_mode\":\"{allocator_mode}\",\"capture_mb\":{:.6},\"capture_ms\":{:.6}}}",
                         bytes as f64 / (1024.0 * 1024.0),
                         us as f64 / 1000.0
                     ));
@@ -12283,9 +12714,11 @@ mod tests {
         let shape = BnShape::TinyHash;
         let sigmas = spec_sigmas.to_vec();
         assert_eq!(
-            sigmas, spec_sigmas,
+            sigmas, G2B_SIGMA_MIB,
             "g2b: two_chain sigma ladder follows the gate spec (never a hard-coded ladder)"
         );
+        let (page_size, _thp) = bn_page_size_used();
+        let allocator_mode = bn_section_cold();
         let captured_entry_count = 2 + 2 * OTHER_PER_CHAIN;
         let other_entries_json = format!(
             "[{{\"chain\":0,\"count\":{OTHER_PER_CHAIN},\"entry_bytes\":{OTHER_ENTRY_BYTES}}},{{\"chain\":1,\"count\":{OTHER_PER_CHAIN},\"entry_bytes\":{OTHER_ENTRY_BYTES}}}]"
@@ -12308,7 +12741,9 @@ mod tests {
             let expected_bytes = (2 * big_item + 2 * OTHER_PER_CHAIN * small_item) as u64;
             let mut points = Vec::new();
             let mut all_pass = true;
+            let mut cold_faults = Vec::new();
             for rep in 0..reps {
+                bn_section_cold();
                 bn_refuse_low_memory("g2b two-chain", 2 * sigma_bytes + 300 * 1024 * 1024);
                 let mut ty = Box::new(bn_type(shape));
                 let ht = unsafe { hashtable_create(&mut *ty) };
@@ -12359,6 +12794,7 @@ mod tests {
                 }
                 let inbox = unsafe { attach_ht(ht, false) };
                 let new_big = vec![b'y'; big_value];
+                let faults_before = bn_minor_faults();
                 let (bytes, us, _wall) = unsafe {
                     let mut tm = TableMut::__mint(ht);
                     reset_snapshot_metrics();
@@ -12370,6 +12806,10 @@ mod tests {
                     let m = snapshot_metrics();
                     (m.l1_capture_max_bytes, m.l1_stall_max_us, 0u64)
                 };
+                let faults_after = bn_minor_faults();
+                if let Some((b, a)) = faults_before.zip(faults_after) {
+                    cold_faults.push(a.saturating_sub(b) as f64);
+                }
                 assert_eq!(
                     bytes,
                     expected_bytes,
@@ -12386,8 +12826,17 @@ mod tests {
                     bytes as f64 / (1024.0 * 1024.0)
                 ));
             }
+            if !cold_faults.is_empty() {
+                let cold_min = cold_faults.iter().cloned().fold(f64::INFINITY, f64::min);
+                assert!(
+                    bn_cold_fresh(cold_min, sigma_bytes, page_size),
+                    "g2b two_chain {sigma} MiB: every rep must fault its fresh pages (min minor faults {cold_min} < {})",
+                    0.95 * (sigma_bytes as f64 / page_size as f64)
+                );
+            }
             out.push(format!(
-                "{{\"sigma_mib\":{sigma},\"big_field_bytes\":8,\"big_value_bytes\":{big_value},\"big_item_bytes\":{big_item},\"two_fields\":2,\"other_entries_per_chain\":{OTHER_PER_CHAIN},\"other_entry_value_bytes\":{OTHER_ENTRY_BYTES},\"other_entry_item_bytes\":{small_item},\"captured_entry_count\":{captured_entry_count},\"expected_capture_bytes\":{expected_bytes},\"source_chain_bytes\":{sigma_bytes},\"other_entries\":{other_entries_json},\"bar_ms\":{bar:.6},\"all_pass_informational\":{all_pass},\"points\":[{}]}}",
+                "{{\"sigma_mib\":{sigma},\"big_field_bytes\":8,\"big_value_bytes\":{big_value},\"big_item_bytes\":{big_item},\"two_fields\":2,\"other_entries_per_chain\":{OTHER_PER_CHAIN},\"other_entry_value_bytes\":{OTHER_ENTRY_BYTES},\"other_entry_item_bytes\":{small_item},\"captured_entry_count\":{captured_entry_count},\"expected_capture_bytes\":{expected_bytes},\"source_chain_bytes\":{sigma_bytes},\"other_entries\":{other_entries_json},\"bar_ms\":{bar:.6},\"allocator_mode\":\"{allocator_mode}\",\"freshness_verified\":{},\"all_pass_informational\":{all_pass},\"points\":[{}]}}",
+                !cold_faults.is_empty(),
                 points.join(",")
             ));
         }
@@ -12583,10 +13032,15 @@ mod tests {
         }
 
         let pvm = format!("[{val_hash},{val_set}]");
+        let thp_json = match &huge.thp {
+            Some(s) => format!("\"{}\"", bn_json_escape(s)),
+            None => "null".to_string(),
+        };
         let out = format!(
-            "{{\"schema\":\"ferrokv.adr0010.4e2b.g2b.v2\",\"method\":\"2d_K_L_rates\",\"method_change\":\"K is swept on each of three chain lengths L in {{8,17,34}} (N=L*K would be collinear at one fixed fill); the standardised condition number of [1,K,N] (intercept kept, other columns centred and unit-norm) must be <= 1e3; t_c<0 or t_e<0 is negative_rate; a table whose measured mean chain length is outside 10% of L is chain_length_unverified\",\"fork_min_ms\":{fork_min:.6},\"fork_min_source\":\"{}\",\"smoke\":{smoke},\"fork_slack_ms\":{slack:.6},\"reps\":{reps},\"llc_bytes\":{llc_bytes},\"llc_source\":\"{}\",\"t_c_ms\":{},\"t_e_ms\":{},\"t_b_ms_per_mb\":{},\"t_b_huge_ms_per_mib\":{},\"n_max\":{},\"sigma_max_mb\":{},\"e_max_mib\":{},\"n_range\":{{\"lo\":{n_lo:.3},\"hi\":{n_hi:.3}}},\"sigma_range_mib\":{{\"lo\":{sigma_lo:.3},\"hi\":{sigma_hi:.3}}},\"huge_range_mib\":{{\"lo\":{e_lo:.3},\"hi\":{e_hi:.3}}},\"bounds_informational\":true,\"rates\":[{},{}],\"validation_100b\":{},\"predicted_vs_measured\":{},\"byte_sweep\":{},\"huge\":{},\"direct_checks\":{},\"two_chain\":{}}}",
+            "{{\"schema\":\"ferrokv.adr0010.4e2b.g2b.v2\",\"method\":\"2d_K_L_rates\",\"method_change\":\"K is swept on each of three chain lengths L in {{8,17,34}} (N=L*K would be collinear at one fixed fill); the standardised condition number of [1,K,N] (intercept kept, other columns centred and unit-norm) must be <= 1e3; t_c<0 or t_e<0 is negative_rate; a table whose measured mean chain length is outside 10% of L and a K>=16 point whose mean N is outside 10% of K*L are chain_length_unverified\",\"fork_min_ms\":{fork_min:.6},\"fork_min_source\":\"{}\",\"smoke\":{smoke},\"fork_slack_ms\":{slack:.6},\"reps\":{reps},\"llc_bytes\":{llc_bytes},\"llc_source\":\"{}\",\"thp\":{thp_json},\"page_size_used\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"t_b_ms_per_mb\":{},\"t_b_huge_ms_per_mib\":{},\"n_max\":{},\"sigma_max_mb\":{},\"e_max_mib\":{},\"n_range\":{{\"lo\":{n_lo:.3},\"hi\":{n_hi:.3}}},\"sigma_range_mib\":{{\"lo\":{sigma_lo:.3},\"hi\":{sigma_hi:.3}}},\"huge_range_mib\":{{\"lo\":{e_lo:.3},\"hi\":{e_hi:.3}}},\"bounds_informational\":true,\"rates\":[{},{}],\"validation_100b\":{},\"predicted_vs_measured\":{},\"byte_sweep\":{},\"huge\":{},\"direct_checks\":{},\"two_chain\":{}}}",
             bn_json_escape(&fork_min_source),
             bn_json_escape(&llc_source),
+            huge.page_size_used,
             t_c_obj,
             t_e_obj,
             t_b_obj,
