@@ -515,6 +515,37 @@ tests=(
   attach_sleep_raises_bgsave_start_cost
   copy_step_sleep_raises_copy_and_pump_maxima
   gate_negative_config_names_are_rejected_without_the_feature
+  pump_tail_visits_only_dirty_clones
+  pump_tail_release_acceptance
+  cap_bound_pump_uses_full_budget
+  head_remainder_respects_clone_ahead
+  reclaim_keeps_first_step_with_pinned
+  long_iteration_tick_reaches_floor
+  pump_call_never_exceeds_ceiling_plus_step
+  short_iteration_budget_unchanged
+  ceiling_budget_follows_k_t_last
+  partial_step_max_is_64_kib
+  pending_high_water_bounded
+  snapshot_metrics_record_l1_capture_entries
+  config_resetstat_clears_snapshot_metrics
+  allocator_name_reports_the_global_allocator
+  chain_step_bytes_bounded
+  chain_after_partial_step_bytes_bounded
+  partial_on_small_entry_resumes_from_touch
+  touch_huge_entry_is_own_exact_item
+  fold_unpreempted_excludes_involuntary_calls
+  copy_step_max_latch_records_the_max_setting_call
+  copy_step_max_latch_spin_is_on_cpu
+  copy_step_max_latch_sleep_is_voluntary
+  latch_fields_reset_with_run_counters
+  latch_bracket_costs_at_most_5us
+  clone_entries_copied_counts_own_items_and_small_partials
+  pump_call_cpu_bracket_within_budget
+  copy_step_spin_raises_copy_step_max_on_cpu
+  copy_step_sleep_is_never_voidable
+  copy_step_spin_and_sleep_are_exclusive
+  active_expiry_of_attached_uncaptured_huge_field_records_capture_bytes
+  preempt_rusage_layout_matches_libc
 )
 rc=0
 : > "$out"
