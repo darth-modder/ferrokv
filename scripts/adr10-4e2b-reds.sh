@@ -245,11 +245,10 @@ case "$red" in
     file="crates/encodings/src/hashtable_view.rs"
     log="$scratch/g2b-mallopt.log"
     mutate "$file" \
-      '        let allocator_mode = bn_section_cold();
-        let shape = BnShape::Bytes64k;' \
-      '        bn_alloc_warm();
-        let allocator_mode = "warm"; // RED: byte sweep leaks warm pages
-        let shape = BnShape::Bytes64k;' \
+      '                bn_section_cold();
+                let faults_before = bn_minor_faults();' \
+      '                bn_alloc_warm(); // RED: byte sweep leaks warm pages
+                let faults_before = bn_minor_faults();' \
       g2b-mallopt
     args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
       --fork-min-source "${fork_min_source:-red}" --llc-bytes 524288 --k-levels 1,4,16)
