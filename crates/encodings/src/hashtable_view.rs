@@ -2833,6 +2833,25 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 continue;
             }
             let want = item_len(e, wx);
+            // 4c-B B3 (F1(c)): a touch-captured entry ≥ PARTIAL_MIN_LEN is
+            // its own exact-size item. It never goes through `pending` and
+            // never touches `pending_n`; item order relative to `pending` is
+            // free (a completed partial is already pushed out of walk order).
+            if want >= PARTIAL_MIN_LEN {
+                let mut buf = Vec::new();
+                buf.reserve_exact(want);
+                let c = Charge::new(buf.capacity(), &st.clone_bytes);
+                copy_range(e, wx, 0, usize::MAX, &mut buf);
+                debug_assert_eq!(buf.len(), want);
+                captured_bytes = captured_bytes.saturating_add(buf.len() as u64);
+                #[cfg(test)]
+                tests::test_touch_copy(buf.len());
+                st.inbox.push(Item::bytes(buf, 1, c));
+                captured_entries += 1;
+                #[cfg(test)]
+                tests::test_pending_high_water(st.pending.len());
+                continue;
+            }
             st.reserve_pending(want);
             let before = st.pending.len();
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
@@ -6870,6 +6889,87 @@ mod tests {
                 assert_eq!(
                     entry::entry_get_value_bytes(found as *const Entry).to_vec(),
                     bigval(0x7F, 1024 * 1024)
+                );
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// 4c-B B3 RED `touch_huge_entry_is_own_exact_item`: a touch-captured
+    /// entry ≥ 64 KiB is its own exact-size `n == 1` item, never routed
+    /// through `pending`. Mutation: route the huge entry through `pending`
+    /// (the pre-B3 code), which drives the pending high water over 64 KiB and
+    /// emits a multi-entry item.
+    #[test]
+    fn touch_huge_entry_is_own_exact_item() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"probe", b"p");
+            let s1 = field_for_root(ht, 0, "own-s1");
+            let h = field_for_root(ht, 0, "own-h");
+            let s2 = field_for_root(ht, 0, "own-s2");
+            let v1 = b"small-one".to_vec();
+            let huge = bigval(0x81, 1024 * 1024);
+            let v2 = b"small-two".to_vec();
+            raw_h_set(ht, &s1, &v1);
+            raw_h_set(ht, &h, &huge);
+            raw_h_set(ht, &s2, &v2);
+            let frozen = vec![
+                (b"probe".to_vec(), b"p".to_vec()),
+                (s1.clone(), v1),
+                (h.clone(), huge.clone()),
+                (s2.clone(), v2),
+            ];
+            let inbox = attach_ht(ht, false);
+            // No pump: the huge entry is NOT a partial when the touch runs.
+            assert_eq!(
+                test_partial(ht),
+                None,
+                "the huge entry must not be a partial"
+            );
+            test_pending_high_water_reset();
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &s1, b"small-one-new", EXPIRY_NONE);
+            }
+            assert_eq!(
+                test_partial(ht),
+                None,
+                "the touch must not open a partial on the huge entry"
+            );
+            let items = test_inbox_items(&inbox);
+            let huge_items: Vec<(usize, u32, usize)> = items
+                .iter()
+                .copied()
+                .filter(|(len, n, _)| *n == 1 && *len >= 1024 * 1024)
+                .collect();
+            assert_eq!(
+                huge_items.len(),
+                1,
+                "the huge touch-captured entry is exactly one item"
+            );
+            let (len, n, charge) = huge_items[0];
+            assert_eq!(n, 1);
+            assert!(
+                len >= huge.len() && len <= huge.len() + 1024,
+                "item length is the encoded huge entry (got {len})"
+            );
+            assert_eq!(charge, len, "the item carries exactly its buffer capacity");
+            assert!(
+                test_pending_high_water_value() < super::PENDING_ITEM_MAX,
+                "the huge entry never enters pending (high water {})",
+                test_pending_high_water_value()
+            );
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&s1);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(
+                    entry::entry_get_value_bytes(found as *const Entry),
+                    b"small-one-new"
                 );
             });
             hashtable_set_resize_policy(ResizePolicy::Allow);
