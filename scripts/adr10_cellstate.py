@@ -134,8 +134,12 @@ def _orphan_reason(verdict):
     if not verdict.consistent:
         return "tampered"
     if not verdict.usable:
-        reasons = verdict.derived_class.get("reasons") or []
-        return reasons[0] if reasons else "unusable_record"
+        derived = getattr(verdict, "derived_class", None)
+        if isinstance(derived, dict):
+            reason = _reason(derived)
+            if reason:
+                return reason
+        return "unusable_record"
     return "orphan_without_rep_done"
 
 
@@ -151,7 +155,11 @@ def verify_chain(events):
         if event.get("prev_sha256") != previous:
             raise IntegrityError(
                 f"event {index + 1}: prev_sha256 does not link")
-        previous = event_digest(event)
+        try:
+            previous = event_digest(event)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise IntegrityError(
+                f"event {index + 1}: not canonical JSON: {exc}") from exc
     return previous
 
 
@@ -321,11 +329,29 @@ def _empty_counters():
             "invalid_reasons": []}
 
 
+def _reason_and_error(payload):
+    """Return `(reason, error)` for a contribution payload; never raise.
+
+    `criterion` is either absent/None or a string.  `reasons` is either absent
+    or a list of strings.  Anything else is malformed and yields an error
+    string for the caller to record as an integrity entry.
+    """
+    criterion = payload.get("criterion")
+    if criterion is not None and not isinstance(criterion, str):
+        return "", "criterion is not a string"
+    reasons = payload.get("reasons")
+    if "reasons" in payload and not _is_str_list(reasons):
+        return "", "reasons must be a list of strings"
+    if criterion:
+        return criterion, None
+    if reasons:
+        return reasons[0], None
+    return "", None
+
+
 def _reason(payload):
-    if payload.get("criterion"):
-        return payload["criterion"]
-    reasons = payload.get("reasons") or []
-    return reasons[0] if reasons else ""
+    """The contribution reason, or "" when the payload has none/is malformed."""
+    return _reason_and_error(payload)[0]
 
 
 def _add(mapping, key, amount=1):
@@ -466,13 +492,19 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
                     f"event {index + 1}: attempt {number} required must map "
                     f"cells to engines with non-negative integer counts")
                 continue
+            retest_id = payload.get("retest_id")
+            if retest_id is not None and not _is_str(retest_id):
+                state["integrity"].append(
+                    f"event {index + 1}: attempt {number} retest_id is not a "
+                    f"string")
+                continue
             attempt = {
                 "attempt_no": number,
                 "purpose": payload.get("purpose"),
                 "reps": reps,
                 "required": required,
                 "order_swapped": bool(payload.get("order_swapped")),
-                "retest_id": payload.get("retest_id"),
+                "retest_id": retest_id,
                 "engines": list(engines_value),
                 "cells": list(cells_value),
                 "boot_id": event.get("boot_id"),
@@ -510,6 +542,11 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
                 state["integrity"].append(
                     f"event {index + 1}: rep_done rep_id is not a string")
                 continue
+            reason, reason_error = _reason_and_error(payload)
+            if reason_error is not None:
+                state["integrity"].append(
+                    f"event {index + 1}: rep_done {reason_error}")
+                continue
             if rep_id is not None and rep_blobs is not None:
                 blob = rep_blobs.get(rep_id)
                 if blob is None:
@@ -531,7 +568,7 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
             contribution = {
                 "cell": None, "engine": engine,
                 "outcome": outcome,
-                "reason": _reason(payload),
+                "reason": reason,
                 "attempt_no": attempt["attempt_no"] if attempt else None,
                 "index": index,
                 "rep_id": payload.get("rep_id"),
@@ -561,6 +598,19 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
                     f"event {index + 1}: orphan_adopted unknown outcome "
                     f"{adopted_outcome!r}")
                 continue
+            class_error = None
+            criterion = derived.get("criterion")
+            if criterion is not None and not isinstance(criterion, str):
+                class_error = "class criterion is not a string"
+            for field in ("reasons", "missing_fields", "voided_clauses"):
+                if class_error is None and not _is_str_list(derived.get(field)):
+                    class_error = (
+                        f"class {field} must be a list of strings")
+            if class_error is not None:
+                state["integrity"].append(
+                    f"event {index + 1}: orphan_adopted {class_error}")
+                continue
+            adopted_reason = _reason(derived)
             engine = payload.get("engine")
             if engine is not None and not isinstance(engine, str):
                 state["integrity"].append(
@@ -597,7 +647,7 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
             contribution = {
                 "engine": engine,
                 "outcome": adopted_outcome,
-                "reason": _reason(derived),
+                "reason": adopted_reason,
                 "attempt_no": attempt["attempt_no"] if attempt else None,
                 "index": index,
                 "rep_id": rep_id,
@@ -1278,8 +1328,13 @@ class CellStore:
         head = self._read_head()
         if torn is None:
             # No torn tail: verify exactly like read_events, and never write.
-            verify_chain(events)
-            self._verify_anchor(events, head)
+            # The pure fold records a verification failure as an integrity
+            # entry, so a malformed chain must not escape this method either.
+            try:
+                verify_chain(events)
+                self._verify_anchor(events, head)
+            except IntegrityError:
+                pass
         orphans = [{"rep_id": orphan["rep_id"],
                     "sha256": orphan["sha256"], "adopt": False, "cells": []}
                    for orphan in self._orphans(events)]
