@@ -6,12 +6,10 @@ Pytest-free, like adr10_tests.py:
     python3 -I scripts/adr10_rig_tests.py
 
 The prose/consistency/plan tests build their fixtures in memory; the real
-gate-spec is used when it is reachable (ADR10_GATE_SPEC, else the sibling
-artifacts tree, including the pinned
-history/gate-spec.pre-fable-v83-20261126.md).  The r3/r3b cell-state tests
-therefore run with both `ADR10_GATE_SPEC` (the pinned spec of record) and
-`ADR10_FIELD_TABLE` set; they write only under `ADR10_TEST_SCRATCH` (or the
-r3 scratch tree), never /tmp.
+gate-spec is used when it is reachable (ADR10_GATE_SPEC, else the pinned
+step4/gate-spec.md of record).  The r3/r3b cell-state tests therefore run with
+both `ADR10_GATE_SPEC` (the pinned v8.4 spec) and `ADR10_FIELD_TABLE` set; they
+write only under `ADR10_TEST_SCRATCH` (or the r3 scratch tree), never /tmp.
 """
 import ast
 import copy
@@ -3918,6 +3916,11 @@ def test_cellstate_r3b_fold_is_total_under_malformed_fields():
                 items = copy.deepcopy(prefix) + [(kind, payload)] \
                     + copy.deepcopy(suffix)
                 variants.append((f"{kind}.{field}={value!r}", items))
+            payload = copy.deepcopy(base)
+            del payload[field]
+            items = copy.deepcopy(prefix) + [(kind, payload)] \
+                + copy.deepcopy(suffix)
+            variants.append((f"{kind}.{field} deleted", items))
         if kind == "orphan_adopted":
             for field in sorted(klass):
                 for value in weird:
@@ -3926,11 +3929,15 @@ def test_cellstate_r3b_fold_is_total_under_malformed_fields():
                     items = copy.deepcopy(prefix) + [(kind, payload)]
                     variants.append(
                         (f"{kind}.class.{field}={value!r}", items))
+                payload = copy.deepcopy(orphan)
+                del payload["class"][field]
+                items = copy.deepcopy(prefix) + [(kind, payload)]
+                variants.append((f"{kind}.class.{field} deleted", items))
     root = scratch_dir("r3b-fold-fuzz")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
                                boot_id="boot-a", pid=1, ctx=ctx)
-    for name, items in variants:
-        events = chained_events(*items)
+
+    def check(name, events):
         try:
             state = cellstate.fold(events, loaded, ctx=ctx,
                                    rep_blobs={"r": b"x"})
@@ -3949,6 +3956,15 @@ def test_cellstate_r3b_fold_is_total_under_malformed_fields():
                 f"{name}: CellStore.fold raised {type(exc).__name__}: {exc}"
             ) from exc
         assert isinstance(state, dict), name
+
+    for name, items in variants:
+        check(name, chained_events(*items))
+    for key in ("seq", "prev_sha256", "type", "payload", "ts_ns", "boot_id",
+                "pid"):
+        events = chained_events(("attempt_start", copy.deepcopy(attempt)),
+                                ("rep_done", copy.deepcopy(rep)))
+        del events[-1][key]
+        check(f"event.{key} deleted", events)
 
 
 def test_cellstate_r3b_fold_crash_regressions_are_named():
@@ -4003,6 +4019,60 @@ def test_cellstate_r3b_fold_crash_regressions_are_named():
         except Exception as exc:
             raise AssertionError(
                 f"{name}: fold raised {type(exc).__name__}: {exc}"
+            ) from exc
+        assert isinstance(state, dict), name
+        assert state["integrity"], name
+
+
+def test_cellstate_r3b_deep_fields_under_a_head_anchor_never_raise():
+    loaded = real_spec()
+    ctx = golden_ctx()
+    attempt = cell_event_attempt()
+    rep = {"attempt_no": 1, "rep_id": "r", "engine": "ferrokv-default",
+           "cells": ["c"], "outcome": "VALID", "criterion": None,
+           "reasons": []}
+    klass = {"outcome": "VALID", "criterion": None, "reasons": [],
+             "missing_fields": [], "voided_clauses": []}
+    sha = cellstate.sha256_bytes(b"x")
+    deep = []
+    for _ in range(100000):
+        deep = [deep]
+
+    def anchored(items, mutate):
+        events = chained_events(*items)
+        head = (len(events), cellstate.event_digest(events[-1]))
+        mutate(events[-1])
+        return events, head
+
+    cases = {
+        "rep_done.reasons": anchored(
+            [attempt, ("rep_done", dict(rep))],
+            lambda event: event["payload"].__setitem__("reasons", deep)),
+        "rep_done.criterion": anchored(
+            [attempt, ("rep_done", dict(rep))],
+            lambda event: event["payload"].__setitem__("criterion", deep)),
+        "orphan_adopted.class.reasons": anchored(
+            [attempt, ("orphan_adopted", {
+                "rep_id": "r", "sha256": sha, "class": dict(klass),
+                "engine": "ferrokv-default", "cells": ["c"],
+                "attempt_no": 1})],
+            lambda event: event["payload"]["class"].__setitem__(
+                "reasons", deep)),
+        "orphan_adopted.class.criterion": anchored(
+            [attempt, ("orphan_adopted", {
+                "rep_id": "r", "sha256": sha, "class": dict(klass),
+                "engine": "ferrokv-default", "cells": ["c"],
+                "attempt_no": 1})],
+            lambda event: event["payload"]["class"].__setitem__(
+                "criterion", deep)),
+    }
+    for name, (events, head) in cases.items():
+        try:
+            state = cellstate.fold(events, loaded, ctx=ctx,
+                                   rep_blobs={"r": b"x"}, head=head)
+        except Exception as exc:
+            raise AssertionError(
+                f"{name}: fold with a head raised {type(exc).__name__}: {exc}"
             ) from exc
         assert isinstance(state, dict), name
         assert state["integrity"], name

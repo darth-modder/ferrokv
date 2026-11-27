@@ -177,7 +177,12 @@ def verify_anchor(events, head):
     if not _is_int(seq) or seq < 1 or seq > len(events):
         raise IntegrityError(
             f"events.head: seq {seq!r} is outside the log")
-    if event_digest(events[seq - 1]) != sha256:
+    try:
+        digest = event_digest(events[seq - 1])
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise IntegrityError(
+            f"event {seq}: not canonical JSON: {exc}") from exc
+    if digest != sha256:
         raise IntegrityError(
             f"event {seq}: sha256 does not match events.head")
 
@@ -428,7 +433,7 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
     if head is not None:
         try:
             verify_anchor(events, head)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             state["integrity"].append("events.head: malformed anchor")
         except IntegrityError as exc:
             state["integrity"].append(str(exc))
