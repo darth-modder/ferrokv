@@ -478,6 +478,10 @@ tests=(
   keyspace_info_on_a_million_keys_completes_within_a_millisecond
   keyspace_info_does_not_lookup_each_key
   active_expire_updates_the_keyspace_avg_ttl_estimate
+  # INFO keyspace O(1) fix1: exact expire.c blend arithmetic and fold cadence.
+  avg_ttl_blend_truncates_the_whole_sum_like_expire_c
+  avg_ttl_blend_matches_expire_c_for_rising_falling_and_reset
+  avg_ttl_fold_uses_one_batch_per_keys_visit
   # ADR-0010 (c) 4b fix1b: Fable amendment counters.
   view_pump_calls_are_tick_only_and_wait_calls_separate
   snapshot_pump_calls_are_tick_only_and_wait_calls_separate

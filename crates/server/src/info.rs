@@ -574,8 +574,10 @@ mod keyspace_info_tests {
         }
     }
 
-    // RED (release): INFO's default sections on 1,000,000 keys stay O(1).
+    // RED (release): the keyspace section on 1,000,000 keys stays O(1).
     // The old keyspace section walked every key and did a TTL lookup per key.
+    // Only `INFO keyspace` is timed, so the `/proc` reads in the other default
+    // sections (`Server`, `Memory`) cannot make this flaky.
     #[cfg(not(debug_assertions))]
     #[test]
     fn keyspace_info_on_a_million_keys_completes_within_a_millisecond() {
@@ -585,14 +587,12 @@ mod keyspace_info_tests {
         // Warm the allocator and the text formatting; the sample is the median
         // of five calls, which stays well clear of scheduler noise while the
         // old O(N) section took seconds on this dataset.
-        let info = vec![b"INFO".to_vec()];
-        let _ = server.info(false, &info);
+        let _ = server.info_keyspace();
         let mut samples = [Duration::ZERO; 5];
         for sample in &mut samples {
             let started = Instant::now();
-            let reply = server.info(false, &info);
+            let text = server.info_keyspace();
             *sample = started.elapsed();
-            let text = String::from_utf8_lossy(&reply);
             assert!(
                 text.contains("db0:keys=1000000,expires=1000000"),
                 "unexpected keyspace line: {text}"
@@ -602,7 +602,7 @@ mod keyspace_info_tests {
         let median = samples[samples.len() / 2];
         assert!(
             median <= Duration::from_millis(1),
-            "INFO on 1,000,000 keys took {median:?} (median)"
+            "INFO keyspace on 1,000,000 keys took {median:?} (median)"
         );
     }
 

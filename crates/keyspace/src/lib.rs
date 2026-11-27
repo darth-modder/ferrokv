@@ -1036,7 +1036,11 @@ impl Db {
             0.817073, 0.800731, 0.784717, 0.769022, 0.753642, 0.738569, 0.723798,
         ];
         let factor = AVG_TTL_FACTOR[times.clamp(1, 16) - 1];
-        self.avg_ttl = sample + ((self.avg_ttl - sample) as f64 * factor) as i64;
+        // expire.c:394 assigns the whole double expression to the `mstime_t`
+        // field, so the sum is truncated only once: `sample + (old - sample) *
+        // factor`. Truncating the product first would be off by one while the
+        // estimate is rising (old < sample).
+        self.avg_ttl = (sample as f64 + (self.avg_ttl - sample) as f64 * factor) as i64;
     }
     /// Clears the estimate when the DB has no expiring keys.
     /// port of valkey-9.1.2 expire.c:activeExpireCycle (`avg_ttl = 0` when
@@ -5692,6 +5696,78 @@ mod tests {
             }
         }
         assert_eq!(found, vec![(b"volatile".to_vec(), 10_000)]);
+    }
+
+    // expire.c:394 converts the whole `avg_ttl + (old - avg_ttl) * factor`
+    // double expression to `long long`, so the product is never truncated
+    // before the addition. old=1000, sample=2001, factor=0.98:
+    //   2001 + (1000 - 2001) * 0.98 = 1020.02 -> 1020.
+    #[test]
+    fn avg_ttl_blend_truncates_the_whole_sum_like_expire_c() {
+        let mut db = Db::new();
+        db.observe_avg_ttl(1_000, 1);
+        assert_eq!(db.avg_ttl(), 1_000);
+        db.observe_avg_ttl(2_001, 1);
+        assert_eq!(db.avg_ttl(), 1_020);
+    }
+
+    // Drives the blend through rising, falling and reset steps and compares
+    // every result with a direct transcription of expire.c:53 and 394.
+    #[test]
+    fn avg_ttl_blend_matches_expire_c_for_rising_falling_and_reset() {
+        const AVG_TTL_FACTOR: [f64; 16] = [
+            0.98, 0.9604, 0.941192, 0.922368, 0.903921, 0.885842, 0.868126, 0.850763, 0.833748,
+            0.817073, 0.800731, 0.784717, 0.769022, 0.753642, 0.738569, 0.723798,
+        ];
+        fn c_blend(old: i64, sample: i64, times: usize) -> i64 {
+            let factor = AVG_TTL_FACTOR[times - 1];
+            (sample as f64 + (old - sample) as f64 * factor) as i64
+        }
+
+        enum Step {
+            Observe(i64, usize),
+            Reset,
+        }
+        let script = [
+            Step::Observe(5_000, 1),
+            // Rising: sample above the old estimate (C differs from the old
+            // product-then-add form by one here).
+            Step::Observe(9_001, 1),
+            // Falling with a multi-batch factor.
+            Step::Observe(1_999, 3),
+            // Rising at the largest table index.
+            Step::Observe(8_003, 16),
+            // Falling again.
+            Step::Observe(1_001, 2),
+            // `avg_ttl = 0` restarts from the next sample.
+            Step::Reset,
+            Step::Observe(7_777, 1),
+            Step::Observe(7_001, 4),
+        ];
+
+        let mut db = Db::new();
+        let mut expected = 0i64;
+        for step in script {
+            match step {
+                Step::Reset => {
+                    db.reset_avg_ttl();
+                    expected = 0;
+                }
+                Step::Observe(sample, times) => {
+                    expected = if expected == 0 {
+                        sample
+                    } else {
+                        c_blend(expected, sample, times)
+                    };
+                    db.observe_avg_ttl(sample, times);
+                    assert_eq!(
+                        db.avg_ttl(),
+                        expected,
+                        "avg_ttl after sample={sample}, times={times}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
