@@ -3871,33 +3871,141 @@ def test_cellstate_r3b_orphan_adoption_is_a_reverified_event():
 def test_cellstate_r3b_fold_is_total_under_malformed_fields():
     loaded = real_spec()
     ctx = golden_ctx()
-    base = {"attempt_no": 1, "rep_id": "r", "engine": "ferrokv-default",
-            "cells": ["c"], "outcome": "VALID", "criterion": None}
-    weird = [None, 0, 1, True, 1.5, "", "x", [], ["x"], {}, {"x": 1}]
-    variants = [("non-dict payload", ["not", "a", "dict"])]
-    for field in sorted(base):
-        for value in weird:
-            payload = dict(base)
-            payload[field] = value
-            variants.append((f"{field}={value!r}", payload))
+    deep = []
+    for _ in range(64):
+        deep = [deep]
+    weird = [None, 0, 1, True, 1.5, "", "x", [], ["x"], {}, {"x": 1},
+             deep]
+    attempt = {"attempt_no": 1, "purpose": "gate", "reps": 1,
+               "order_swapped": False, "retest_id": None, "cells": ["c"],
+               "engines": ["ferrokv-default"], "required": None}
+    rep = {"attempt_no": 1, "rep_id": "r", "engine": "ferrokv-default",
+           "cells": ["c"], "outcome": "VALID", "criterion": None,
+           "reasons": []}
+    klass = {"outcome": "VALID", "criterion": None, "reasons": [],
+             "missing_fields": [], "voided_clauses": []}
+    orphan = {"rep_id": "r", "sha256": cellstate.sha256_bytes(b"x"),
+              "class": klass, "engine": "ferrokv-default", "cells": ["c"],
+              "attempt_no": 1}
+    bases = {
+        "attempt_start": (attempt, [],
+                          [("attempt_complete", {"attempt_no": 1})]),
+        "rep_done": (rep, [("attempt_start", attempt)], []),
+        "orphan_adopted": (orphan, [("attempt_start", attempt)], []),
+        "attempt_complete": ({"attempt_no": 1},
+                             [("attempt_start", attempt)], []),
+        "attempt_interrupted": ({"attempt_no": 1,
+                                 "kind": "same_boot_abort"},
+                                [("attempt_start", attempt)], []),
+        "rep_quarantined": ({"rep_id": "r", "cells": ["c"],
+                             "reason": "x"}, [], []),
+        "calibration_fail": ({"cell": "c"},
+                             [("attempt_start", attempt)], []),
+        "rig_broken": ({"reason": "x"}, [], []),
+        "host_unfit": ({"cells": ["c"]}, [], []),
+        "rig_blocked": ({"who": "w", "cells": ["c"]}, [], []),
+        "retest_declared": ({"retest_id": "r", "cells": ["c"]}, [], []),
+        "superseded": ({"cell": "c", "by": "b"}, [], []),
+        "repair": ({"reason": "x"}, [], []),
+    }
+    variants = [("non-dict payload", [
+        ("attempt_start", attempt), ("rep_done", ["not", "a", "dict"])])]
+    for kind, (base, prefix, suffix) in bases.items():
+        for field in sorted(base):
+            for value in weird:
+                payload = copy.deepcopy(base)
+                payload[field] = copy.deepcopy(value)
+                items = copy.deepcopy(prefix) + [(kind, payload)] \
+                    + copy.deepcopy(suffix)
+                variants.append((f"{kind}.{field}={value!r}", items))
+        if kind == "orphan_adopted":
+            for field in sorted(klass):
+                for value in weird:
+                    payload = copy.deepcopy(orphan)
+                    payload["class"][field] = copy.deepcopy(value)
+                    items = copy.deepcopy(prefix) + [(kind, payload)]
+                    variants.append(
+                        (f"{kind}.class.{field}={value!r}", items))
     root = scratch_dir("r3b-fold-fuzz")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
                                boot_id="boot-a", pid=1, ctx=ctx)
-    for name, payload in variants:
-        events = chained_events(cell_event_attempt(), ("rep_done", payload))
-        state = cellstate.fold(events, loaded, ctx=ctx, rep_blobs={})
+    for name, items in variants:
+        events = chained_events(*items)
+        try:
+            state = cellstate.fold(events, loaded, ctx=ctx,
+                                   rep_blobs={"r": b"x"})
+        except Exception as exc:
+            raise AssertionError(
+                f"{name}: pure fold raised {type(exc).__name__}: {exc}"
+            ) from exc
         assert isinstance(state, dict), name
         store.events_path.write_bytes(b"".join(
             cellstate.canonical_json(event) + b"\n" for event in events))
         store._write_head(len(events), cellstate.event_digest(events[-1]))
-        state = store.fold()
+        try:
+            state = store.fold()
+        except Exception as exc:
+            raise AssertionError(
+                f"{name}: CellStore.fold raised {type(exc).__name__}: {exc}"
+            ) from exc
         assert isinstance(state, dict), name
-    state = cellstate.fold(
-        chained_events(cell_event_attempt(),
-                       ("rep_done", dict(base, rep_id={"x": 1}))),
-        loaded, ctx=ctx, rep_blobs={})
-    assert any("rep_id is not a string" in item
-               for item in state["integrity"]), state["integrity"]
+
+
+def test_cellstate_r3b_fold_crash_regressions_are_named():
+    loaded = real_spec()
+    ctx = golden_ctx()
+    attempt = cell_event_attempt()
+    rep = {"attempt_no": 1, "rep_id": "r", "engine": "ferrokv-default",
+           "cells": ["c"], "outcome": "VALID", "criterion": None,
+           "reasons": []}
+    klass = {"outcome": "VALID", "criterion": None, "reasons": [],
+             "missing_fields": [], "voided_clauses": []}
+    sha = cellstate.sha256_bytes(b"x")
+    cases = {}
+    for label, value in (("int", 1), ("bool", True), ("float", 1.5),
+                         ("dict", {"x": 1})):
+        cases[f"rep_done_reasons_{label}"] = (
+            chained_events(attempt, ("rep_done", dict(rep, reasons=value))),
+            {"r": b"x"})
+        cases[f"orphan_adopted_class_reasons_{label}"] = (
+            chained_events(attempt, ("orphan_adopted", {
+                "rep_id": "r", "sha256": sha,
+                "class": dict(klass, reasons=value),
+                "engine": "ferrokv-default", "cells": ["c"],
+                "attempt_no": 1})), {"r": b"x"})
+    for label, value in (("list", []), ("list_nonempty", ["x"]),
+                         ("dict", {}), ("dict_nonempty", {"x": 1})):
+        start = {"attempt_no": 1, "purpose": "gate", "reps": 1,
+                 "order_swapped": False, "retest_id": value,
+                 "cells": ["c"], "engines": ["ferrokv-default"],
+                 "required": None}
+        cases[f"attempt_start_retest_id_{label}"] = (
+            chained_events(("attempt_start", start),
+                           ("rep_done", dict(rep)),
+                           ("attempt_complete", {"attempt_no": 1})),
+            {"r": b"x"})
+    deep = []
+    for _ in range(100000):
+        deep = [deep]
+    events = chained_events(attempt, ("rep_done", dict(rep)))
+    events[-1]["payload"]["reasons"] = deep
+    cases["rep_done_reasons_deep_recursion"] = (events, {"r": b"x"})
+    events = chained_events(attempt, ("orphan_adopted", {
+        "rep_id": "r", "sha256": sha, "class": dict(klass),
+        "engine": "ferrokv-default", "cells": ["c"], "attempt_no": 1}))
+    events[-1]["payload"]["class"]["reasons"] = deep
+    cases["orphan_adopted_class_reasons_deep_recursion"] = (
+        events, {"r": b"x"})
+    assert len(cases) == 14, sorted(cases)
+    for name, (events, blobs) in cases.items():
+        try:
+            state = cellstate.fold(events, loaded, ctx=ctx, rep_blobs=blobs)
+        except Exception as exc:
+            raise AssertionError(
+                f"{name}: fold raised {type(exc).__name__}: {exc}"
+            ) from exc
+        assert isinstance(state, dict), name
+        assert state["integrity"], name
 
 
 def test_cellstate_r3b_rep_done_naming_a_missing_rep_is_an_integrity_error():
