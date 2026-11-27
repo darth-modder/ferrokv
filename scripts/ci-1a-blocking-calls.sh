@@ -111,4 +111,19 @@ if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|executor-fsync|
     printf '%s\n' "$bad"
     fail=1
 fi
+# 4c-B B7 (4e-2h carry (c)): `executor-test-sleep` is a closed set of
+# (file, fn) pairs. A new tagged sleep/spin in any other function fails until
+# it is triaged here (the spin lives in the same pair as the sleep).
+allowed_test_sleep=$(printf '%s\n' \
+    "crates/encodings/src/hashtable_view.rs${TAB}maybe_delay_copy_step" \
+    "crates/encodings/src/hashtable_view.rs${TAB}test_l1_stall_delay" \
+    "crates/server/src/gate_negative.rs${TAB}sleep_attach_start")
+if bad=$(tail -n +2 "$inv" \
+    | awk -F'\t' '$1 == "executor-test-sleep" {print $3 "\t" $4}' \
+    | sort -u \
+    | comm -23 - <(printf '%s\n' "$allowed_test_sleep" | sort -u)); [ -n "$bad" ]; then
+    echo "ci-1a-blocking-calls: executor-test-sleep outside the sanctioned (file, fn) pairs:"
+    printf '%s\n' "$bad"
+    fail=1
+fi
 exit $fail

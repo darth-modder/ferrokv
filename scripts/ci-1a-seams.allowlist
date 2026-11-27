@@ -10,6 +10,8 @@
 1	clippy.toml	{ path = "encodings::hashtable::view::attach", reason = "ADR-0010 (c) 1d-ii L7/2a-i: attach only at snapshot start with no keyspace write handle live; production reaches it through Db::start_snapshot_run (2a-ii), never directly" },
 1	clippy.toml	{ path = "encodings::hashtable::view::attach_in", reason = "ADR-0010 (c) FU-1C-RUNBYTES/2a-i: the run-owned attach entry; like attach, start-of-save only with no keyspace write handle live" },
 1	clippy.toml	{ path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i/2b/MED-1: pump(owner) is unsafe because a live keyspace write handle on any of that owner's tables would defeat the borrow discipline; it touches only clones of the given owner in all four passes; sanctioned safe entries are KvStore::snapshot_pump / snapshot_pump_wait (&mut self) and the keyspace-internal unsafe wait-loop pump_in_wait(owner)" },
+1	clippy.toml	{ path = "encodings::hashtable::view::set_copy_step_sleep_us", reason = "ADR-0010 (c) 4e-2h carry (a)/4c-B B6: test-only executor copy-step delay setter; only the single sanctioned Server::apply_gate_negative_config site (gate-negative-hooks feature) may install it" },
+1	clippy.toml	{ path = "encodings::hashtable::view::set_copy_step_spin_us", reason = "ADR-0010 (c) 4c-B B6: test-only executor copy-step busy-spin setter; only the single sanctioned Server::apply_gate_negative_config site (gate-negative-hooks feature) may install it; mutually exclusive with the sleep setter" },
 1	clippy.toml	{ path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-iii/2b: attach at start is allowed only at the single sanctioned Server::start_bgsave site (CLONE_ATTACH_DEFAULT=true since 2b); every other caller is denied" },
 1	clippy.toml	{ path = "keyspace::Db::start_thread_snapshot_run", allow-invalid = true, reason = "ADR-0010 (c) 3-iv: the thread-build attach-at-start entry is reached only through the single sanctioned Server::start_bgsave helper attach_thread_snapshot_run; every other caller is denied" },
 1	clippy.toml	{ path = "keyspace::pump_in_wait", allow-invalid = true, reason = "ADR-0010 (c) I14/2b H1/MED-1: the unsafe executor wait pump requires no live keyspace write handle and pumps only the named owner's clones; only the keyspace wait sites that hold &mut Db may call it (the reader passes None and never pumps)" },
@@ -99,13 +101,15 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(1)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(600_000 + i)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(i)));
-22	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
+26	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
 4	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht1, mk(v)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(100 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
+1	crates/encodings/src/hashtable_view.rs	assert!(super::super::hashtable_add(head_ht, mk(v)));
+1	crates/encodings/src/hashtable_view.rs	assert!(super::super::hashtable_add(ht, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-62	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+65	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let mut tm2 = TableMut::__mint(ht2);
@@ -170,6 +174,7 @@
 1	crates/keyspace/tests/ui/mint_forge.rs	let _cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };
 1	crates/keyspace/tests/ui/mint_forge.rs	let f = encodings::hashtable::TableMut::mint;
 1	crates/keyspace/tests/ui/write_held.rs	let mut cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };
+1	crates/server/src/gate_negative.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the only sanctioned setter site (4e-2h carry (a)).
 1	crates/server/src/snapshot.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct attach (H1).
 1	crates/server/src/snapshot.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach (2a-iii server tests).
 1	crates/server/src/snapshot.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the single sanctioned server attach site (2a-iii).

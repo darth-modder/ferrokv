@@ -92,6 +92,8 @@ for enc in $(ls -t "$deps"/libencodings-*.rlib 2>/dev/null); do
         "encodings::hashtable::chain_mut" \
         "encodings::hashtable::hashtable_add" \
         "encodings::hashtable::hashtable_add_or_find" \
+        "encodings::hashtable::view::set_copy_step_sleep_us" \
+        "encodings::hashtable::view::set_copy_step_spin_us" \
         "keyspace::Db::start_snapshot_run"; then
         exit 1
     fi

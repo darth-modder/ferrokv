@@ -5,6 +5,7 @@ not-executor	1	crates/encodings/src/hashtable_view.rs	abort_impl	.lock()	2b inve
 not-executor	1	crates/encodings/src/hashtable_view.rs	abort_with	let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	attach_impl	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	classify_marked_release	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	1	crates/encodings/src/hashtable_view.rs	copy_step_max_latch_spin_is_on_cpu	std::thread::sleep(Duration::from_millis(1));	test-only fresh-CFS-slice sleep before the 3 ms spin pump (test thread; not the executor)
 not-executor	1	crates/encodings/src/hashtable_view.rs	drop	&& let Ok(mut map) = RUN_BYTES.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	drop	.join()	test-harness teardown-thread join (not a pump site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	drop	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
@@ -12,7 +13,8 @@ not-executor	1	crates/encodings/src/hashtable_view.rs	drop	for (table, st) in se
 not-executor	1	crates/encodings/src/hashtable_view.rs	drop	let mut marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	is_aborted	self.state.lock().unwrap_or_else(|e| e.into_inner()).aborted	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	is_sealed	self.state.lock().unwrap_or_else(|e| e.into_inner()).sealed	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
-executor-test-sleep	1	crates/encodings/src/hashtable_view.rs	maybe_sleep_copy_step	std::thread::sleep(Duration::from_micros(us));	ADR-0010 (c) 4e-2h test-hook-only executor copy-step delay, zero unless the non-default gate-negative-hooks feature sets it (G10 negative proof; not a clone wait)
+executor-test-sleep	1	crates/encodings/src/hashtable_view.rs	maybe_delay_copy_step	std::hint::spin_loop();	ADR-0010 (c) 4c-B B6 test-hook-only executor copy-step busy spin, zero unless the non-default gate-negative-hooks feature sets it (G10 on-CPU negative proof; not a clone wait)
+executor-test-sleep	1	crates/encodings/src/hashtable_view.rs	maybe_delay_copy_step	std::thread::sleep(Duration::from_micros(us));	ADR-0010 (c) 4e-2h/4c-B test-hook-only executor copy-step sleep, zero unless the non-default gate-negative-hooks feature sets it (G10 negative proof; not a clone wait)
 not-executor	1	crates/encodings/src/hashtable_view.rs	other_entries	.join()	test-harness thread join (bio-hook probe; not a pump site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	pop	let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	pop_wait	.wait_timeout(st, remaining)	writer/bio inbox wait with a bounded 10 ms timeout (not the executor pump)
@@ -28,6 +30,7 @@ not-executor	1	crates/encodings/src/hashtable_view.rs	red_run_bytes_teardown_rem
 not-executor	1	crates/encodings/src/hashtable_view.rs	red_run_bytes_teardown_removes	let inbox = rx.recv().unwrap();	test-harness channel receive (not a pump site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	red_two_thread_registries	.join()	test-harness thread join (not a pump site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	red_two_thread_registries	.join();	test-harness thread join (not a pump site)
+not-executor	1	crates/encodings/src/hashtable_view.rs	remove_from_open	self.open.drain(..n);	Vec drain of the sealed prefix of the open list (O(1) memmove, no wait; 4c-A)
 not-executor	1	crates/encodings/src/hashtable_view.rs	run_bytes_for	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	run_release_if_drained	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/encodings/src/hashtable_view.rs	seal	let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
@@ -718,6 +721,7 @@ executor-pumps	1	crates/server/src/commands.rs	debug	std::thread::sleep((deadlin
 not-executor	1	crates/server/src/commands.rs	run_bgsave_to_end	std::thread::yield_now();	test helper
 not-executor	1	crates/server/src/commands.rs	serial	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/server/src/config.rs	serial	.lock()	G9 test serialisation lock (not a pump site)
+not-executor	1	crates/server/src/gate_negative.rs	copy_step_spin_raises_copy_step_max_on_cpu	std::thread::sleep(Duration::from_millis(2));	test-only fresh-CFS-slice sleep before the 3 ms spin pump (test thread; not the executor)
 not-executor	1	crates/server/src/gate_negative.rs	serial	SERIAL.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 executor-test-sleep	1	crates/server/src/gate_negative.rs	sleep_attach_start	std::thread::sleep(Duration::from_micros(self.attach_sleep_us));	ADR-0010 (c) 4e-2h: bounded test-only delay in the BGSAVE command path, i.e. on the executor; compiled only under the non-default gate-negative-hooks feature (G1 negative proof; not a clone wait)
 not-executor	1	crates/server/src/gate_negative.rs	tick_to_end	std::thread::sleep(Duration::from_millis(1));	test-harness thread (1a: no pumps anywhere)
@@ -765,6 +769,7 @@ not-executor	3	crates/server/src/snapshot.rs	g8_default_build_kill_matrix	std::t
 not-executor	1	crates/server/src/snapshot.rs	g8_writer_only_after_sealed_clone_is_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	held_writer_handle	HELD_WRITER_HANDLE.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	3	crates/server/src/snapshot.rs	killed_writer_stops_before_draining_the_queue	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
+not-executor	1	crates/server/src/snapshot.rs	long_iteration_tick_reaches_floor	std::thread::sleep(Duration::from_millis(t_ms));	4c-A budget RED test harness sleep between driven iterations (test thread; not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 executor-pumps	1	crates/server/src/snapshot.rs	park_not_hard_blocked	Some(h) => h.park_not_hard_blocked(),	production DbSink one-park; the executor caller wait_sink_pumping pumps between parks (H1)
 not-executor	1	crates/server/src/snapshot.rs	production_g14_head_clone	std::thread::yield_now();	test-harness bounded yield driving the save ticks

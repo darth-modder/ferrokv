@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# ADR-0010 (c) step 1a CI greps. Runs all five checks; exits non-zero on the
-# first failure. Usage: scripts/ci-1a.sh  (from the worktree root)
+# ADR-0010 (c) step 1a CI greps. Runs the step-1a seam checks and the feature
+# clippy builds below; exits non-zero on the first failure. Usage:
+# scripts/ci-1a.sh  (from the worktree root)
 # With REGEN=1, the content-keyed data files are regenerated instead of
 # checked (review the git diff before committing).
 set -u

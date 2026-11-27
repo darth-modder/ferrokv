@@ -86,3 +86,10 @@ fn forge_start_snapshot_run_ufcs_value() {
     let f = <keyspace::Db>::start_snapshot_run;
     let _ = f;
 }
+
+// ADR-0010 (c) 4e-2h carry (a) / 4c-B B6: the test-only copy-step delay
+// setters are clippy-banned outside the single sanctioned gate-negative site.
+fn forge_copy_step_setters() {
+    encodings::hashtable::view::set_copy_step_sleep_us(1);
+    encodings::hashtable::view::set_copy_step_spin_us(1);
+}
