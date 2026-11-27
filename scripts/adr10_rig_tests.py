@@ -163,7 +163,8 @@ def numeric_literals(source):
     return found
 
 
-ALLOWED_LITERALS = {0.0, 1.0, 100.0, 1000.0, 1e6, 1e9}
+ALLOWED_LITERALS = {0.0, 1.0, 100.0, 1000.0, 1e6, 1e9,
+                    1024.0}  # 1024 is the MiB unit, never a gate threshold
 
 
 def raises_spec_error(fn):
@@ -5046,25 +5047,71 @@ def test_r4_probe_p2b_g2_without_a_valkey_fork_is_error():
     assert result["verdict"] == "ERROR"
 
 
+def _r4_g2_calib(t_c=1.0, t_e=10.0, t_b=1.0, fork_min=1.0):
+    return {"t_c_ms": t_c, "t_e_ms": t_e, "t_b_ms_per_mb": t_b,
+            "valkey_fork_min_ms": fork_min}
+
+
+def _r4_g2_exempt(config, **over):
+    entry = {"config_key": config, "k_cmd": 1, "N_design": 1,
+             "Sigma_design_mb": 1, "R_cell": 0}
+    entry.update(over)
+    return entry
+
+
 def test_r4_g2_exempt_cell_needs_every_rep_to_confirm_the_capture():
-    spec = copy.deepcopy(real_spec())
     config = "hash/one/100/tiny"
-    set_path(spec.doc, "cells.G2.l1_exempt_cells", [config])
+    spec = copy.deepcopy(real_spec())
+    set_path(spec.doc, "cells.G2.l1_exempt_cells", [_r4_g2_exempt(config)])
     ref = _r4_ref("G2", spec)
-    reps = [r4_rep(save_max=50.0, first_write=50.0)
+    calib = _r4_g2_calib()
+    tiny = {"snapshot_l1_capture_max_entries": 1,
+            "snapshot_l1_capture_max_bytes": 1}
+    reps = [r4_rep(save_max=50.0, first_write=50.0, fields=tiny)
             for _ in range(spec.raw("cells.G2.reps"))]
-    gated = evaluation.eval_g2(r4_cell("G2"), reps, ref, {}, spec)
+    gated = evaluation.eval_g2(r4_cell("G2"), reps, ref, calib, spec)
     assert gated["verdict"] == "FAIL"
     assert not any(c["name"] == "G2.l1_scope" for c in gated["clauses"])
 
-    fields = {"snapshot_l1_capture_max_entries": 1,
-              "snapshot_l1_capture_max_bytes": 1}
-    reps = [r4_rep(save_max=50.0, first_write=50.0, fields=fields)
+    confirmed = {"snapshot_l1_capture_max_entries": 1,
+                 "snapshot_l1_capture_max_bytes": 1024 * 1024}
+    reps = [r4_rep(save_max=50.0, first_write=50.0, fields=confirmed)
             for _ in range(spec.raw("cells.G2.reps"))]
-    exempt = evaluation.eval_g2(r4_cell("G2"), reps, ref, {}, spec)
+    exempt = evaluation.eval_g2(r4_cell("G2"), reps, ref, calib, spec)
     assert exempt["verdict"] == "NOT_IMPLEMENTED"
     assert evaluation.cell_outcome(exempt) == "INCOMPLETE"
     assert any(c["name"] == "G2.l1_scope" for c in exempt["clauses"])
+
+    bare = copy.deepcopy(real_spec())
+    set_path(bare.doc, "cells.G2.l1_exempt_cells", [config])
+    reps = [r4_rep(save_max=50.0, first_write=50.0, fields=confirmed)
+            for _ in range(bare.raw("cells.G2.reps"))]
+    refused = evaluation.eval_g2(r4_cell("G2"), reps, ref, calib, bare)
+    assert refused["verdict"] == "FAIL"
+    assert not any(c["name"] == "G2.l1_scope" for c in refused["clauses"])
+
+
+def test_r4_g2_l1_exemption_requires_the_designed_inequality():
+    config = "hash/one/100/tiny"
+    spec = copy.deepcopy(real_spec())
+    set_path(spec.doc, "cells.G2.l1_exempt_cells", [_r4_g2_exempt(config)])
+    ref = _r4_ref("G2", spec)
+    big = {"snapshot_l1_capture_max_entries": 1,
+           "snapshot_l1_capture_max_bytes": 10 * 1024 * 1024}
+    reps = [r4_rep(save_max=999.0, first_write=999.0, fields=big)
+            for _ in range(spec.raw("cells.G2.reps"))]
+    below = _r4_g2_calib(t_c=0.0, t_e=0.0, t_b=0.0, fork_min=10.0)
+    result = evaluation.eval_g2(r4_cell("G2"), reps, ref, below, spec)
+    assert result["verdict"] == "FAIL"
+    assert not any(c["name"] == "G2.l1_scope" for c in result["clauses"])
+    tiny = {"snapshot_l1_capture_max_entries": 1,
+            "snapshot_l1_capture_max_bytes": 1}
+    reps = [r4_rep(save_max=999.0, first_write=999.0, fields=tiny)
+            for _ in range(spec.raw("cells.G2.reps"))]
+    result = evaluation.eval_g2(r4_cell("G2"), reps, ref,
+                                _r4_g2_calib(), spec)
+    assert result["verdict"] == "FAIL"
+    assert not any(c["name"] == "G2.l1_scope" for c in result["clauses"])
 
 
 def test_r4_g3_phase_configuration_mismatch_is_error():
@@ -5167,6 +5214,19 @@ def test_r4_g4_missing_drain_reason_is_error():
     assert drain["pass"] == "ERROR"
 
 
+def test_r4_g4_excludes_write_free_reps():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G4.reps"))]
+    wf = _r4_write_free()
+    wf["phases"][0]["info_post"] = {"fields": {
+        "snapshot_clone_bytes_peak": 10 ** 12,
+        "snapshot_last_attached_bytes": 0}}
+    reps.append(wf)
+    result = evaluation.eval_g4(r4_cell("G4"), reps, None, {}, spec)
+    assert result["verdict"] == "PASS"
+    assert not any(c["name"] == "G4.rep_count" for c in result["clauses"])
+
+
 def test_r4_probe_p5_g12_digest_mismatch_fails_and_bad_digest_errors():
     spec = real_spec()
     ref = {"digest_write_free": "b" * 40}
@@ -5234,6 +5294,66 @@ def test_r4_g12_missing_dump_fields_are_clause_errors():
     assert result["verdict"] == "ERROR"
 
 
+def test_r4_g12_timed_reps_without_measurement_dumps_are_error():
+    spec = real_spec()
+    ref = {"digest_write_free": "a" * 40}
+    reps = [r4_rep() for _ in range(spec.raw("cells.G12.reps"))]
+    for rep in reps:
+        for phase in rep["phases"]:
+            phase.pop("dump", None)
+    reps.append(_r4_write_free())
+    result = evaluation.eval_g12(r4_cell("G12"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert any(c["name"] == "G12.check_rdb" and c["pass"] == "ERROR"
+               for c in result["clauses"])
+    assert any(c["name"] == "G12.valkey_load" and c["pass"] == "ERROR"
+               for c in result["clauses"])
+
+    reps = [r4_rep() for _ in range(spec.raw("cells.G12.reps"))]
+    for rep in reps:
+        for phase in rep["phases"]:
+            phase["dump"] = None
+    reps.append(_r4_write_free())
+    result = evaluation.eval_g12(r4_cell("G12"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+
+
+def test_r4_g12_unknown_purpose_is_error():
+    spec = real_spec()
+    ref = {"digest_write_free": "a" * 40}
+    reps = [r4_rep() for _ in range(spec.raw("cells.G12.reps"))]
+    reps.append(_r4_write_free())
+    reps.append(r4_rep(purpose="gat"))
+    result = evaluation.eval_g12(r4_cell("G12"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+    clause = next(c for c in result["clauses"] if c["name"] == "G12.purpose")
+    assert clause["pass"] == "ERROR"
+
+
+def test_r4_g12_digest_rep_is_scoped_to_the_cell_build():
+    spec = real_spec()
+    ref = {"digest_write_free": "a" * 40}
+    reps = [r4_rep(engine="ferrokv-default")
+            for _ in range(spec.raw("cells.G12.reps"))]
+    wrong = _r4_write_free()
+    wrong["id"]["engine"] = "ferrokv-thread"
+    reps.append(wrong)
+    result = evaluation.eval_g12(
+        r4_cell("G12", build="default"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert any(c["name"] == "G12.digest" and c["pass"] == "ERROR"
+               for c in result["clauses"])
+
+    reps = [r4_rep(engine="ferrokv-thread")
+            for _ in range(spec.raw("cells.G12.reps"))]
+    right = _r4_write_free()
+    right["id"]["engine"] = "ferrokv-thread"
+    reps.append(right)
+    result = evaluation.eval_g12(
+        r4_cell("G12", build="thread"), reps, ref, {}, spec)
+    assert result["verdict"] == "PASS"
+
+
 def test_r4_probe_p6_g10_zero_counters_is_error():
     spec = real_spec()
     fields = {"snapshot_copy_step_max_us": 0,
@@ -5260,6 +5380,37 @@ def test_r4_probe_p6b_g10_r4_skips_the_l10_pump_bar():
                if c["name"] in ("G10.pump_call", "G10.step",
                                 "G10.ceiling_trigger"))
     assert result["verdict"] == "NOT_IMPLEMENTED"
+
+
+def test_r4_g10_evaluates_every_phase_even_with_zero_done_and_pumps():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G10.reps"))]
+    for rep in reps:
+        rep["phases"][1]["info_post"]["fields"].update({
+            "snapshot_copy_step_max_us": 9999,
+            "snapshot_pump_call_max_us": 1700,
+            "snapshot_clone_done_us": 0, "snapshot_pump_calls": 0})
+    result = evaluation.eval_g10(r4_cell("G10"), reps, None, {}, spec)
+    assert result["verdict"] == "FAIL"
+    assert any(c["name"] == "G10.step" and c["pass"] is False
+               for c in result["clauses"])
+    every = evaluation.g10_invariant_all_reps(reps, spec)
+    assert every["verdict"] == "FAIL"
+    assert any(c["name"] == "G10.step" and c["pass"] is False
+               for c in every["clauses"])
+
+
+def test_r4_g10_absent_counters_are_error_even_in_a_quiet_phase():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G10.reps"))]
+    reps[0]["phases"][1]["info_post"]["fields"].update({
+        "snapshot_clone_done_us": 0, "snapshot_pump_calls": 0})
+    del reps[0]["phases"][1]["info_post"]["fields"][
+        "snapshot_copy_step_max_us"]
+    result = evaluation.eval_g10(r4_cell("G10"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert any(c["name"] == "G10.step" and c["pass"] == "ERROR"
+               for c in result["clauses"])
 
 
 def test_r4_probe_p7_g1b_zero_attached_fails():
@@ -5329,24 +5480,68 @@ def test_r4_every_clause_records_a_spec_key_path():
     for result in results:
         assert result["clauses"]
         for clause in result["clauses"]:
-            assert clause["key_paths"]
             for path in clause["key_paths"]:
                 assert isinstance(path, str) and path
                 spec.resolve(path)
 
 
+class _R4Recorder:
+    def __init__(self, spec):
+        self._spec = spec
+        self.reads = []
+
+    def _record(self, path):
+        self.reads.append(path)
+
+    def raw(self, path):
+        self._record(path)
+        return self._spec.raw(path)
+
+    def num(self, path):
+        self._record(path)
+        return self._spec.num(path)
+
+    def resolve(self, path):
+        self._record(path)
+        return self._spec.resolve(path)
+
+    def bool(self, path):
+        self._record(path)
+        return self._spec.bool(path)
+
+    def str(self, path):
+        self._record(path)
+        return self._spec.str(path)
+
+    def __getattr__(self, name):
+        return getattr(self._spec, name)
+
+
+def _assert_clause_reads(result, reads):
+    for clause in result["clauses"]:
+        for path in clause["key_paths"]:
+            assert path in reads, (clause["name"], path)
+
+
 def test_r4_clause_key_paths_are_the_keys_actually_read():
-    loaded = real_spec()
+    base = real_spec()
+    g1b_spec = _R4Recorder(base)
     g1b = evaluation.eval_g1b(
         r4_cell("G1b"),
-        [r4_rep() for _ in range(loaded.raw("cells.G1b.reps"))],
-        _r4_ref("G1b", loaded), {}, loaded)
+        [r4_rep() for _ in range(base.raw("cells.G1b.reps"))],
+        _r4_ref("G1b", base), {}, g1b_spec)
+    _assert_clause_reads(g1b, set(g1b_spec.reads))
     rtt = next(c for c in g1b["clauses"] if c["name"] == "G1b.rtt")
     assert rtt["key_paths"] == ["cells.G1.threshold_ms_over_fork"]
+
+    g4_spec = _R4Recorder(base)
     g4 = evaluation.eval_g4(
         r4_cell("G4"),
-        [r4_rep() for _ in range(loaded.raw("cells.G4.reps"))],
-        None, {}, loaded)
+        [r4_rep() for _ in range(base.raw("cells.G4.reps"))],
+        None, {}, g4_spec)
+    _assert_clause_reads(g4, set(g4_spec.reads))
+    assert "cells.G4.drain_ratio" not in g4_spec.reads
+    assert "cells.G4.entries_copied_pass" not in g4_spec.reads
     clone = next(c for c in g4["clauses"] if c["name"] == "G4.clone_bytes")
     assert "cells.G4.no_adopt_clone_bytes_ratio" in clone["key_paths"]
     assert "cells.G4.l2_fixed_mib" in clone["key_paths"]
@@ -5357,6 +5552,58 @@ def test_r4_clause_key_paths_are_the_keys_actually_read():
     assert "cells.G4.slack_mb" in rss["key_paths"]
     assert "cells.G4.slack_pct" in rss["key_paths"]
     assert "cells.G4.rss_pass" not in rss["key_paths"]
+    drain = next(c for c in g4["clauses"] if c["name"] == "G4.drain")
+    assert drain["key_paths"] == []
+    entries = next(c for c in g4["clauses"] if c["name"] == "G4.entries_copied")
+    assert entries["key_paths"] == []
+
+    g2_spec = _R4Recorder(base)
+    g2 = evaluation.eval_g2(
+        r4_cell("G2"),
+        [r4_rep() for _ in range(base.raw("cells.G2.reps"))],
+        _r4_ref("G2", base), {}, g2_spec)
+    _assert_clause_reads(g2, set(g2_spec.reads))
+
+    g10_spec = _R4Recorder(base)
+    g10 = evaluation.eval_g10(
+        r4_cell("G10"),
+        [r4_rep() for _ in range(base.raw("cells.G10.reps"))],
+        None, {}, g10_spec)
+    _assert_clause_reads(g10, set(g10_spec.reads))
+
+    g12_spec = _R4Recorder(base)
+    g12 = evaluation.eval_g12(
+        r4_cell("G12"),
+        [r4_rep() for _ in range(base.raw("cells.G12.reps"))]
+        + [_r4_write_free()],
+        {"digest_write_free": "a" * 40}, {}, g12_spec)
+    _assert_clause_reads(g12, set(g12_spec.reads))
+    assert "cells.G12.pass" not in g12_spec.reads
+    assert "cells.G12.key_count" not in g12_spec.reads
+
+    exempt_spec = copy.deepcopy(base)
+    config = "hash/one/100/tiny"
+    set_path(exempt_spec.doc, "cells.G2.l1_exempt_cells",
+             [_r4_g2_exempt(config)])
+    exempt_rec = _R4Recorder(exempt_spec)
+    confirmed = {"snapshot_l1_capture_max_entries": 1,
+                 "snapshot_l1_capture_max_bytes": 1024 * 1024}
+    exempt = evaluation.eval_g2(
+        r4_cell("G2"),
+        [r4_rep(save_max=50.0, first_write=50.0, fields=confirmed)
+         for _ in range(exempt_spec.raw("cells.G2.reps"))],
+        _r4_ref("G2", exempt_spec), _r4_g2_calib(), exempt_rec)
+    _assert_clause_reads(exempt, set(exempt_rec.reads))
+    assert any(c["name"] == "G2.l1_scope" for c in exempt["clauses"])
+
+    fake = {"clauses": [{"name": "bad",
+                         "key_paths": ["cells.G4.entries_copied_pass"]}]}
+    try:
+        _assert_clause_reads(fake, {"cells.G4.reps"})
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("a wrong-but-resolving key path was accepted")
 
 
 def test_r4_recoverage_g1_pass_and_fail():
