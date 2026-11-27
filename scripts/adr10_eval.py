@@ -244,6 +244,9 @@ def _g1_bar(spec, filter_ctx, ref, reps):
     clauses = []
     reasons = []
     if ref is None or ref.get("state") != "FORMED":
+        # Design §3.2: G1 is ERROR when its reference is not FORMED, unlike
+        # G1b and G2, which propagate the reference state (RIG_BLOCKED or
+        # INCOMPLETE) through `_ref_result` per §1.5.
         state = _bad_ref(ref)
         clauses.append(_clause("G1.reference", ["cells.G1.reps"],
                                "reference is FORMED", ref,
@@ -335,17 +338,64 @@ def eval_g1b(cell, reps, ref, calib, spec):
     threshold = _ms(spec, "cells.G1.threshold_ms_over_fork")
     if rtt_error or not rtts:
         clauses.append(_clause(
-            "G1b.rtt", ["cells.G1b.threshold_ms_over_fork"],
+            "G1b.rtt", ["cells.G1.threshold_ms_over_fork"],
             "median_of_reps(client_rtt_ms) <= valkey_fork_ms + threshold",
             None, None, ERROR))
     else:
         median = statistics.median(rtts)
         passed = median <= ref_ms + threshold
         clauses.append(_clause(
-            "G1b.rtt", ["cells.G1b.threshold_ms_over_fork"],
+            "G1b.rtt", ["cells.G1.threshold_ms_over_fork"],
             "median_of_reps(client_rtt_ms) <= valkey_fork_ms + threshold",
             median, ref_ms + threshold, passed))
     return _result(clauses, reasons=reasons)
+
+
+def _l1_exemption(spec, cell):
+    """The pre-registered L1 exemption for this cell, if any.
+
+    v8.4's `l1_exempt_cells` is empty; an entry is either the config_key
+    string or a mapping carrying the designed capture (`N_design` and
+    `Sigma_design_mb`).  A bare string means the designed capture is not
+    quantified, so only a present, positive counter can confirm it.
+    """
+    config = _cell(cell, "config_key")
+    for entry in spec.resolve("cells.G2.l1_exempt_cells") or []:
+        if isinstance(entry, dict):
+            if entry.get("config_key") == config or entry.get("cell") == config:
+                return entry
+        elif entry == config:
+            return {}
+    return None
+
+
+def _l1_counters_confirm(exempt, ferro, spec, reasons):
+    """Every rep must show the designed capture counters (l1_scope_rule)."""
+    for rep in ferro:
+        try:
+            entries = _get(_phase(rep, "A"),
+                           "info_post.fields.snapshot_l1_capture_max_entries")
+            capture = _get(_phase(rep, "A"),
+                           "info_post.fields.snapshot_l1_capture_max_bytes")
+        except _Missing as exc:
+            reasons.append(f"missing:{exc.path}")
+            return False
+        n_design = exempt.get("N_design")
+        if n_design is None:
+            if entries <= 0:
+                return False
+        elif entries < n_design:
+            return False
+        sigma_design = exempt.get("Sigma_design_mb")
+        if sigma_design is None:
+            if capture <= 0:
+                return False
+        else:
+            mib = (spec.num("cells.G4.l2_fixed_mib")
+                   / spec.raw("cells.G4.l2_fixed_mib"))
+            if capture < sigma_design * mib:
+                return False
+    return True
 
 
 def eval_g2(cell, reps, ref, calib, spec):
@@ -362,6 +412,14 @@ def eval_g2(cell, reps, ref, calib, spec):
             "G2.rep_count", ["cells.G2.reps"],
             "len(ferrokv reps) == reps", len(ferro), planned, ERROR))
         reasons.append(f"rep_count:{len(ferro)}")
+    exempt = _l1_exemption(spec, cell)
+    if exempt is not None and _l1_counters_confirm(exempt, ferro, spec, reasons):
+        clauses.append(_clause(
+            "G2.l1_scope",
+            ["cells.G2.l1_exempt_cells", "cells.G2.l1_scope_rule"],
+            "exempt cell: every rep confirms the designed capture", True,
+            True, NI))
+        return _result(clauses, reasons=reasons)
     max_ok = True
     fw_ok = True
     max_error = ref["max_ms_median"] is None
@@ -393,12 +451,6 @@ def eval_g2(cell, reps, ref, calib, spec):
         "ferrovk_first_write_ms <= valkey_fork_ms + threshold", fw_lhs,
         ref["fork_ms_median"] + fw_threshold,
         ERROR if fw_error else fw_ok))
-    exempt = spec.resolve("cells.G2.l1_exempt_cells")
-    if exempt and _cell(cell, "config_key") in exempt:
-        clauses.append(_clause(
-            "G2.l1_scope", ["cells.G2.l1_exempt_cells"],
-            "exempt cell: designed L1 cost and both capture counters", None,
-            None, NI))
     return _result(clauses, reasons=reasons)
 
 
@@ -428,6 +480,7 @@ def eval_g3(cell, reps, ref, calib, spec):
     p99_lhs = None
     p99_rhs = None
     config_ok = True
+    config_error = False
     for rep in ferro:
         try:
             a = _phase(rep, "A")
@@ -458,6 +511,7 @@ def eval_g3(cell, reps, ref, calib, spec):
             reasons.append(f"missing:{exc.path}")
             tp_error = True
             p99_error = True
+            config_error = True
     clauses.append(_clause(
         "G3.throughput", ["cells.G3.throughput_ratio_min"],
         "save.throughput >= ratio_min * nosave.throughput", tput_lhs,
@@ -472,7 +526,8 @@ def eval_g3(cell, reps, ref, calib, spec):
          "cells.G3.closed_loop.read_pct", "cells.G3.closed_loop.write_pct",
          "cells.G3.open_loop_capacity_pct"],
         "A loadgen == closed_loop and B rate == capacity * A.nosave throughput",
-        config_ok, True, config_ok))
+        config_ok, True,
+        ERROR if config_error or not config_ok else True))
     return _result(clauses, reasons=reasons)
 
 
@@ -484,6 +539,18 @@ def _l2_bytes(fields, spec):
     touched = _get(fields, "snapshot_clones_touched")
     return (fixed + touched * per_clone
             + math.ceil(buckets * bits / _BITS_PER_BYTE))
+
+
+_L2_PATHS = ("cells.G4.l2_fixed_mib", "cells.G4.l2_per_touched_clone_kib",
+             "cells.G4.l2_bits_per_bucket")
+
+
+def _g4_pass(error, ni, ok):
+    if error:
+        return ERROR
+    if ni:
+        return NI
+    return ok
 
 
 def eval_g4(cell, reps, ref, calib, spec):
@@ -499,12 +566,21 @@ def eval_g4(cell, reps, ref, calib, spec):
     required = ("snapshot_clone_bytes_peak", "snapshot_clone_pin_bytes_peak",
                 "snapshot_retired_peak_bytes", "db_large_index_bytes")
     inputs = list(spec.resolve("cells.G4.inputs_required"))
+    entry_inputs = ("snapshot_last_attached_entries",
+                    "snapshot_clone_entries_copied")
+    spec.num("cells.G4.drain_ratio")
     drain_ok = True
+    drain_error = False
     required_ok = True
-    all_inputs = True
-    l2_ok = True
+    clone_ok = True
+    clone_error = False
+    clone_ni = False
     rss_ok = True
+    rss_error = False
+    rss_ni = False
     entries_ok = True
+    entries_error = False
+    entries_ni = False
     via_slack = False
     clone_lhs = None
     clone_rhs = None
@@ -514,94 +590,208 @@ def eval_g4(cell, reps, ref, calib, spec):
         try:
             phase = _phase(rep, "A")
             fields = _get(phase, "info_post.fields")
-            for name in required:
-                _get(fields, name)
         except _Missing as exc:
             reasons.append(f"missing:{exc.path}")
             required_ok = False
-            all_inputs = False
+            clone_error = rss_error = entries_error = True
             continue
-        if phase.get("drain_end_reason") != "drained":
-            drain_ok = False
-        if not all(name in fields for name in inputs):
-            all_inputs = False
+        required_missing = False
+        for name in required:
+            try:
+                _get(fields, name)
+            except _Missing as exc:
+                reasons.append(f"missing:{exc.path}")
+                required_ok = False
+                required_missing = True
+        if required_missing:
+            clone_error = rss_error = True
             continue
         try:
-            attached = _get(fields, "snapshot_last_attached_bytes")
-            clone_peak = _get(fields, "snapshot_clone_bytes_peak")
-            retired = _get(fields, "snapshot_retired_peak_bytes")
-            db_index = _get(fields, "db_large_index_bytes")
-            l2 = _l2_bytes(fields, spec)
-            ratio = spec.num("cells.G4.no_adopt_clone_bytes_ratio")
-            bound = ratio * attached + l2
-            clone_lhs = clone_peak if clone_lhs is None else max(clone_lhs,
-                                                                 clone_peak)
-            clone_rhs = bound if clone_rhs is None else min(clone_rhs, bound)
-            l2_ok = l2_ok and clone_peak <= bound
-            memory = _get(rep, "memory.phases.A")
-            rss_delta = (_get(memory, "rss_peak_bytes")
-                         - _get(memory, "rss_baseline_bytes"))
-            drift = _get(memory, "nosave_drift_bytes")
-            slack = max(spec.num("cells.G4.slack_mb"),
-                        spec.num("cells.G4.slack_pct")
-                        * _get(rep, "prov.dataset.S_bytes")) + drift
-            rss_bound = clone_peak + retired + db_index + l2 + slack
-            rss_lhs = rss_delta if rss_lhs is None else max(rss_lhs, rss_delta)
-            rss_rhs = rss_bound if rss_rhs is None else min(rss_rhs, rss_bound)
-            passed = rss_delta <= rss_bound
-            rss_ok = rss_ok and passed
-            if passed and slack > 0:
-                via_slack = True
-            copied = _get(fields, "snapshot_clone_entries_copied")
-            attached_entries = _get(fields, "snapshot_last_attached_entries")
-            if _purpose(rep) == "write_free":
-                total = (_get(rep, "prov.dataset.N")
-                         * _get(rep, "prov.dataset.K"))
-                entries_ok = entries_ok and copied == attached_entries \
-                    and attached_entries == total
-            else:
-                entries_ok = entries_ok and copied <= attached_entries
+            drain_reason = _get(phase, "drain_end_reason")
+            drain_ok = drain_ok and drain_reason == "drained"
         except _Missing as exc:
             reasons.append(f"missing:{exc.path}")
-            all_inputs = False
+            drain_error = True
+        missing = [name for name in inputs if name not in fields]
+        non_entry_missing = [name for name in missing
+                             if name not in entry_inputs]
+        entry_missing = [name for name in missing if name in entry_inputs]
+        for name in missing:
+            reasons.append(f"missing:info_post.fields.{name}")
+        if non_entry_missing:
+            clone_error = rss_error = True
+        if entry_missing:
+            clone_ni = rss_ni = entries_ni = True
+        if not non_entry_missing:
+            l2 = None
+            try:
+                l2 = _l2_bytes(fields, spec)
+            except _Missing as exc:
+                reasons.append(f"missing:{exc.path}")
+                clone_error = rss_error = True
+            if l2 is not None:
+                try:
+                    attached = _get(fields, "snapshot_last_attached_bytes")
+                    clone_peak = _get(fields, "snapshot_clone_bytes_peak")
+                    ratio = spec.num("cells.G4.no_adopt_clone_bytes_ratio")
+                    bound = ratio * attached + l2
+                    clone_lhs = clone_peak if clone_lhs is None \
+                        else max(clone_lhs, clone_peak)
+                    clone_rhs = bound if clone_rhs is None \
+                        else min(clone_rhs, bound)
+                    clone_ok = clone_ok and clone_peak <= bound
+                except _Missing as exc:
+                    reasons.append(f"missing:{exc.path}")
+                    clone_error = True
+                try:
+                    clone_peak = _get(fields, "snapshot_clone_bytes_peak")
+                    retired = _get(fields, "snapshot_retired_peak_bytes")
+                    db_index = _get(fields, "db_large_index_bytes")
+                    memory = _get(rep, "memory.phases.A")
+                    rss_delta = (_get(memory, "rss_peak_bytes")
+                                 - _get(memory, "rss_baseline_bytes"))
+                    drift = _get(memory, "nosave_drift_bytes")
+                    slack = max(
+                        spec.num("cells.G4.slack_mb"),
+                        spec.num("cells.G4.slack_pct")
+                        * _get(rep, "prov.dataset.S_bytes")) + drift
+                    base = clone_peak + retired + db_index + l2
+                    rss_bound = base + slack
+                    rss_lhs = rss_delta if rss_lhs is None \
+                        else max(rss_lhs, rss_delta)
+                    rss_rhs = rss_bound if rss_rhs is None \
+                        else min(rss_rhs, rss_bound)
+                    passed = rss_delta <= rss_bound
+                    rss_ok = rss_ok and passed
+                    if base < rss_delta <= rss_bound:
+                        via_slack = True
+                except _Missing as exc:
+                    reasons.append(f"missing:{exc.path}")
+                    rss_error = True
+        if not entry_missing:
+            try:
+                copied = _get(fields, "snapshot_clone_entries_copied")
+                attached_entries = _get(fields,
+                                        "snapshot_last_attached_entries")
+                if _purpose(rep) == "write_free":
+                    total = (_get(rep, "prov.dataset.N")
+                             * _get(rep, "prov.dataset.K"))
+                    entries_ok = entries_ok and copied == attached_entries \
+                        and attached_entries == total
+                else:
+                    entries_ok = entries_ok and copied <= attached_entries
+            except _Missing as exc:
+                reasons.append(f"missing:{exc.path}")
+                entries_error = True
     clauses.append(_clause(
         "G4.required_counters", ["cells.G4.inputs_required"],
         "the four §1.3 counters are present", required_ok, True,
         True if required_ok else ERROR))
     clauses.append(_clause(
         "G4.drain", ["cells.G4.drain_ratio"],
-        "drain_end_reason == drained", drain_ok, "drained", drain_ok))
-    if not all_inputs:
-        clauses.append(_clause(
-            "G4.clone_bytes", ["cells.G4.clone_bytes_pass_no_adopt"],
-            "clone_bytes_peak <= ratio * attached_value_bytes + L2", None,
-            None, NI))
-        clauses.append(_clause(
-            "G4.rss", ["cells.G4.rss_pass"],
-            "rss_delta_peak <= clone + retired + db_index + L2 + slack", None,
-            None, NI))
-        clauses.append(_clause(
-            "G4.entries_copied", ["cells.G4.entries_copied_pass"],
-            "entries_copied <= attached_entries (write-free: ==)", None, None,
-            NI))
-    else:
-        clauses.append(_clause(
-            "G4.clone_bytes", ["cells.G4.clone_bytes_pass_no_adopt"],
-            "clone_bytes_peak <= ratio * attached_value_bytes + L2", clone_lhs,
-            clone_rhs, l2_ok))
-        clauses.append(_clause(
-            "G4.rss", ["cells.G4.rss_pass"],
-            "rss_delta_peak <= clone + retired + db_index + L2 + slack (flag "
-            f"via slack: {via_slack})", rss_lhs, rss_rhs, rss_ok))
-        clauses.append(_clause(
-            "G4.entries_copied", ["cells.G4.entries_copied_pass"],
-            "entries_copied <= attached_entries (write-free: == and == N*K)",
-            entries_ok, True, entries_ok))
+        "drain_end_reason == drained", drain_ok, "drained",
+        ERROR if drain_error else drain_ok))
+    clauses.append(_clause(
+        "G4.clone_bytes",
+        ["cells.G4.no_adopt_clone_bytes_ratio", *_L2_PATHS],
+        "clone_bytes_peak <= ratio * attached_value_bytes + L2", clone_lhs,
+        clone_rhs, _g4_pass(clone_error, clone_ni, clone_ok)))
+    clauses.append(_clause(
+        "G4.rss",
+        ["cells.G4.slack_mb", "cells.G4.slack_pct", *_L2_PATHS],
+        "rss_delta_peak <= clone + retired + db_index + L2 + slack (flag "
+        f"via slack: {via_slack})", rss_lhs, rss_rhs,
+        _g4_pass(rss_error, rss_ni, rss_ok)))
+    clauses.append(_clause(
+        "G4.entries_copied", ["cells.G4.entries_copied_pass"],
+        "entries_copied <= attached_entries (write-free: == and == N*K)",
+        entries_ok, True,
+        _g4_pass(entries_error, entries_ni, entries_ok)))
     return _result(clauses, reasons=reasons)
 
 
 def _g10_us(spec, path):
     return _us(spec, path)
+
+
+def _g10_rep_clauses(rep, spec, load=None, row=None):
+    """Evaluate the G10 clauses on one FerroKV rep (all of its save phases)."""
+    clauses = []
+    reasons = []
+    ceiling = _g10_us(spec, "cells.G10.ceiling_us")
+    trigger_cap = _g10_us(spec, "cells.G10.copy_step_ceiling_trigger_us")
+    invariant_max = _g10_us(spec, "cells.G10.invariant_max_us")
+    l10_cap = _g10_us(spec, "cells.G10.l10_l100_pump_call_max_us")
+    voided = set(rep.get("class", {}).get("voided_clauses", []))
+    worked = False
+    for phase in rep.get("phases", []):
+        fields = phase.get("info_post", {}).get("fields", {})
+        if fields.get("snapshot_clone_done_us", 0) > 0 \
+                or fields.get("snapshot_pump_calls", 0) > 0:
+            worked = True
+    if not worked:
+        clauses.append(_clause(
+            "G10.save_work", ["cells.G10.clauses"],
+            "the rep ran a save that copied", 0, 1, ERROR))
+        reasons.append("no_save_work")
+        return clauses, reasons
+    for phase in rep.get("phases", []):
+        try:
+            fields = _get(phase, "info_post.fields")
+            step = _get(fields, "snapshot_copy_step_max_us")
+            pump = _get(fields, "snapshot_pump_call_max_us")
+        except _Missing as exc:
+            reasons.append(f"missing:{exc.path}")
+            clauses.append(_clause(
+                "G10.pump_call", ["cells.G10.ceiling_us"],
+                "pump_call_max_us <= ceiling_us + copy_step_max_us",
+                None, None, ERROR))
+            clauses.append(_clause(
+                "G10.step", ["cells.G10.invariant_max_us"],
+                "ceiling_us + copy_step_max_us <= invariant_max_us",
+                None, None, ERROR))
+            continue
+        done = fields.get("snapshot_clone_done_us", 0)
+        pumps = fields.get("snapshot_pump_calls", 0)
+        if not (done > 0 or pumps > 0):
+            continue
+        if "G10.step" not in voided:
+            clauses.append(_clause(
+                "G10.step", ["cells.G10.invariant_max_us"],
+                "ceiling_us + copy_step_max_us <= invariant_max_us",
+                ceiling + step, invariant_max,
+                ceiling + step <= invariant_max))
+        else:
+            reasons.append("clause_voided:G10.step")
+        if "G10.pump_call" not in voided:
+            clauses.append(_clause(
+                "G10.pump_call", ["cells.G10.ceiling_us"],
+                "pump_call_max_us <= ceiling_us + copy_step_max_us", pump,
+                ceiling + step, pump <= ceiling + step))
+        else:
+            reasons.append("clause_voided:G10.pump_call")
+        if "G10.ceiling_trigger" not in voided:
+            clauses.append(_clause(
+                "G10.ceiling_trigger",
+                ["cells.G10.copy_step_ceiling_trigger_us"],
+                "copy_step_max_us <= ceiling_trigger_us", step, trigger_cap,
+                step <= trigger_cap))
+        else:
+            reasons.append("clause_voided:G10.ceiling_trigger")
+        if load in L_LOADS and row != "R4":
+            if pump <= l10_cap:
+                clauses.append(_clause(
+                    "G10.l10_l100_pump_call",
+                    ["cells.G10.l10_l100_pump_call_max_us"],
+                    "pump_call_max_us <= l10_l100_pump_call_max_us", pump,
+                    l10_cap, True))
+            else:
+                clauses.append(_clause(
+                    "G10.l10_l100_pump_call",
+                    ["cells.G10.l10_l100_pump_call_max_us"],
+                    "pump_call_max_us <= l10_l100_pump_call_max_us", pump,
+                    l10_cap, False))
+    return clauses, reasons
 
 
 def eval_g10(cell, reps, ref, calib, spec):
@@ -614,81 +804,11 @@ def eval_g10(cell, reps, ref, calib, spec):
             "G10.rep_count", ["cells.G10.reps"],
             "at least one FerroKV rep", 0, 1, ERROR))
         reasons.append("rep_count:0")
-    ceiling = _g10_us(spec, "cells.G10.ceiling_us")
-    trigger_cap = _g10_us(spec, "cells.G10.copy_step_ceiling_trigger_us")
-    invariant_max = _g10_us(spec, "cells.G10.invariant_max_us")
-    l10_cap = _g10_us(spec, "cells.G10.l10_l100_pump_call_max_us")
     for rep in requested:
-        voided = set(rep.get("class", {}).get("voided_clauses", []))
-        worked = False
-        for phase in rep.get("phases", []):
-            fields = phase.get("info_post", {}).get("fields", {})
-            if fields.get("snapshot_clone_done_us", 0) > 0 \
-                    or fields.get("snapshot_pump_calls", 0) > 0:
-                worked = True
-        if not worked:
-            clauses.append(_clause(
-                "G10.save_work", ["cells.G10.clauses"],
-                "the rep ran a save that copied", 0, 1, ERROR))
-            reasons.append("no_save_work")
-            continue
-        for phase in rep.get("phases", []):
-            try:
-                fields = _get(phase, "info_post.fields")
-                step = _get(fields, "snapshot_copy_step_max_us")
-                pump = _get(fields, "snapshot_pump_call_max_us")
-            except _Missing as exc:
-                reasons.append(f"missing:{exc.path}")
-                clauses.append(_clause(
-                    "G10.pump_call", ["cells.G10.ceiling_us"],
-                    "pump_call_max_us <= ceiling_us + copy_step_max_us",
-                    None, None, ERROR))
-                clauses.append(_clause(
-                    "G10.step", ["cells.G10.invariant_max_us"],
-                    "ceiling_us + copy_step_max_us <= invariant_max_us",
-                    None, None, ERROR))
-                continue
-            done = fields.get("snapshot_clone_done_us", 0)
-            pumps = fields.get("snapshot_pump_calls", 0)
-            if not (done > 0 or pumps > 0):
-                continue
-            if "G10.step" not in voided:
-                clauses.append(_clause(
-                    "G10.step", ["cells.G10.invariant_max_us"],
-                    "ceiling_us + copy_step_max_us <= invariant_max_us",
-                    ceiling + step, invariant_max,
-                    ceiling + step <= invariant_max))
-            else:
-                reasons.append("clause_voided:G10.step")
-            if "G10.pump_call" not in voided:
-                clauses.append(_clause(
-                    "G10.pump_call", ["cells.G10.ceiling_us"],
-                    "pump_call_max_us <= ceiling_us + copy_step_max_us", pump,
-                    ceiling + step, pump <= ceiling + step))
-            else:
-                reasons.append("clause_voided:G10.pump_call")
-            if "G10.ceiling_trigger" not in voided:
-                clauses.append(_clause(
-                    "G10.ceiling_trigger",
-                    ["cells.G10.copy_step_ceiling_trigger_us"],
-                    "copy_step_max_us <= ceiling_trigger_us", step, trigger_cap,
-                    step <= trigger_cap))
-            else:
-                reasons.append("clause_voided:G10.ceiling_trigger")
-            if _cell(cell, "load") in L_LOADS \
-                    and _cell(cell, "row") != "R4":
-                if pump <= l10_cap:
-                    clauses.append(_clause(
-                        "G10.l10_l100_pump_call",
-                        ["cells.G10.l10_l100_pump_call_max_us"],
-                        "pump_call_max_us <= l10_l100_pump_call_max_us", pump,
-                        l10_cap, True))
-                else:
-                    clauses.append(_clause(
-                        "G10.l10_l100_pump_call",
-                        ["cells.G10.l10_l100_pump_call_max_us"],
-                        "pump_call_max_us <= l10_l100_pump_call_max_us", pump,
-                        l10_cap, False))
+        added, added_reasons = _g10_rep_clauses(
+            rep, spec, _cell(cell, "load"), _cell(cell, "row"))
+        clauses.extend(added)
+        reasons.extend(added_reasons)
     if _cell(cell, "row") == "R4":
         clauses.append(_clause(
             "G10.wire", ["cells.G10.clauses.wire", "cells.G10.wire_ops.pass"],
@@ -696,20 +816,44 @@ def eval_g10(cell, reps, ref, calib, spec):
     return _result(clauses, reasons=reasons)
 
 
+def g10_invariant_all_reps(reps, spec):
+    """Evaluate g10_invariant on every FerroKV rep, of any build and cell.
+
+    v8.4 gives `formulas.g10_invariant` a run-wide scope; the per-cell
+    evaluator stays scoped to one build, while the r11 summary calls this on
+    every FerroKV rep it has.
+    """
+    clauses = []
+    reasons = []
+    ferro = [rep for rep in reps if _engine(rep) in FERRO]
+    if not ferro:
+        clauses.append(_clause(
+            "G10.rep_count", ["cells.G10.reps"],
+            "at least one FerroKV rep", 0, 1, ERROR))
+        reasons.append("rep_count:0")
+    for rep in ferro:
+        added, added_reasons = _g10_rep_clauses(rep, spec)
+        clauses.extend(added)
+        reasons.extend(added_reasons)
+    return _result(clauses, reasons=reasons)
+
+
 def eval_g12(cell, reps, ref, calib, spec):
     clauses = []
     reasons = []
-    timed = [rep for rep in reps if _purpose(rep) != "write_free"]
+    timed = [rep for rep in _build_reps(reps, cell)
+             if _purpose(rep) != "write_free"]
     wf = [rep for rep in reps if _purpose(rep) == "write_free"]
-    if timed:
-        planned = spec.raw("cells.G12.reps")
-        if len(timed) != planned:
-            clauses.append(_clause(
-                "G12.rep_count", ["cells.G12.reps"],
-                "len(timed reps) == reps", len(timed), planned, ERROR))
-            reasons.append(f"rep_count:{len(timed)}")
+    planned = spec.raw("cells.G12.reps")
+    if len(timed) != planned:
+        clauses.append(_clause(
+            "G12.rep_count", ["cells.G12.reps"],
+            "len(cell build timed reps) == reps", len(timed), planned, ERROR))
+        reasons.append(f"rep_count:{len(timed)}")
     check_ok = True
+    check_error = False
     load_ok = True
+    load_error = False
     dumps = 0
     for rep in reps:
         for phase in rep.get("phases", []):
@@ -722,7 +866,7 @@ def eval_g12(cell, reps, ref, calib, spec):
                     check_ok = False
             except _Missing as exc:
                 reasons.append(f"missing:{exc.path}")
-                check_ok = False
+                check_error = True
             try:
                 if _get(dump, "valkey_load.rc") != 0:
                     load_ok = False
@@ -731,7 +875,7 @@ def eval_g12(cell, reps, ref, calib, spec):
                     load_ok = False
             except _Missing as exc:
                 reasons.append(f"missing:{exc.path}")
-                load_ok = False
+                load_error = True
     if not dumps:
         clauses.append(_clause(
             "G12.dump_present", ["cells.G12.pass"],
@@ -740,11 +884,11 @@ def eval_g12(cell, reps, ref, calib, spec):
     clauses.append(_clause(
         "G12.check_rdb", ["cells.G12.pass"],
         "valkey-check-rdb rc == 0 for every dump", check_ok, True,
-        ERROR if not dumps else check_ok))
+        ERROR if check_error or not dumps else check_ok))
     clauses.append(_clause(
         "G12.valkey_load", ["cells.G12.pass", "cells.G12.key_count"],
         "valkey_load rc == 0 and dbsize == expected_dbsize", load_ok, True,
-        load_ok))
+        ERROR if load_error else load_ok))
     if spec.bool("cells.G12.write_free_rep_per_R1_config"):
         if not wf:
             clauses.append(_clause(
@@ -763,6 +907,8 @@ def eval_g12(cell, reps, ref, calib, spec):
                     ERROR))
                 reasons.append("missing:reference_digest")
                 return _result(clauses, reasons=reasons)
+            if not HEX40.fullmatch(reference):
+                format_ok = False
             ferro_wf = [rep for rep in wf if _engine(rep) in FERRO]
             if not ferro_wf:
                 clauses.append(_clause(
