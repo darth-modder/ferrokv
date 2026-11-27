@@ -205,7 +205,7 @@ pub fn allocator_name() -> String {
             let ver = s.split('-').next().unwrap_or(&s);
             return format!("jemalloc-{ver}");
         }
-        return "libc".to_string();
+        "libc".to_string()
     }
     #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]
     {
@@ -214,7 +214,7 @@ pub fn allocator_name() -> String {
         if v > 0 {
             return format!("mimalloc-{}.{}.{}", v / 100, (v / 10) % 10, v % 10);
         }
-        return "libc".to_string();
+        "libc".to_string()
     }
     #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
     {
