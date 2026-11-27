@@ -12065,6 +12065,7 @@ mod tests {
                     .iter()
                     .map(|&b| counts[b] * shape.entry_bytes())
                     .sum();
+                bn_section_cold();
                 let faults_before = bn_minor_faults();
                 let (_b2, us, _wall) =
                     unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
@@ -12232,6 +12233,21 @@ mod tests {
     #[cfg(not(all(not(miri), target_os = "linux", target_env = "gnu")))]
     fn bn_mallopt(_param: i32, _value: i32) {}
 
+    /// glibc `malloc_trim(0)`: release free heap chunks back to the OS. Without it,
+    /// `mallopt(M_MMAP_THRESHOLD, ...)` alone cannot make a later same-size
+    /// allocation fresh: glibc first reuses an existing free heap chunk, so a
+    /// "cold" capture would silently run on warm pages (observed for two_chain).
+    #[cfg(all(not(miri), target_os = "linux", target_env = "gnu"))]
+    fn bn_malloc_trim() {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        let _ = unsafe { malloc_trim(0) };
+    }
+
+    #[cfg(not(all(not(miri), target_os = "linux", target_env = "gnu")))]
+    fn bn_malloc_trim() {}
+
     // glibc constants: M_TRIM_THRESHOLD = -1, M_MMAP_THRESHOLD = -3.
     // glibc's built-in defaults; restored after the huge section so the bench's
     // process-global allocator state never leaks into a later section.
@@ -12255,6 +12271,7 @@ mod tests {
     fn bn_alloc_default() {
         bn_mallopt(-3, BN_MMAP_THRESHOLD_DEFAULT);
         bn_mallopt(-1, BN_TRIM_THRESHOLD_DEFAULT);
+        bn_malloc_trim();
     }
 
     /// Whether `bn_alloc_cold`/`bn_alloc_warm` actually control the allocator.
@@ -12267,6 +12284,9 @@ mod tests {
     /// request, so it is labelled accordingly.
     fn bn_section_cold() -> &'static str {
         bn_alloc_cold();
+        // Releasing the free heap chunks is what actually makes the next large
+        // allocation a fresh mmap; the threshold alone would reuse them.
+        bn_malloc_trim();
         if bn_mallopt_available() {
             "cold"
         } else {
@@ -12743,7 +12763,6 @@ mod tests {
             let mut all_pass = true;
             let mut cold_faults = Vec::new();
             for rep in 0..reps {
-                bn_section_cold();
                 bn_refuse_low_memory("g2b two-chain", 2 * sigma_bytes + 300 * 1024 * 1024);
                 let mut ty = Box::new(bn_type(shape));
                 let ht = unsafe { hashtable_create(&mut *ty) };
@@ -12792,9 +12811,15 @@ mod tests {
                         assert_eq!(hashtable_buckets(ht), BUCKETS);
                     }
                 }
-                let inbox = unsafe { attach_ht(ht, false) };
+                // The capture buffer (`Partial::buf`) is preallocated at attach, so
+                // the fault delta must start before `attach_ht`, not at the command.
+                // Re-assert cold mode here: glibc's dynamic mmap threshold can rise
+                // again while the table is built, so set it immediately before the
+                // capture (the huge section does the same per rep).
+                bn_section_cold();
                 let new_big = vec![b'y'; big_value];
                 let faults_before = bn_minor_faults();
+                let inbox = unsafe { attach_ht(ht, false) };
                 let (bytes, us, _wall) = unsafe {
                     let mut tm = TableMut::__mint(ht);
                     reset_snapshot_metrics();
@@ -12810,6 +12835,9 @@ mod tests {
                 if let Some((b, a)) = faults_before.zip(faults_after) {
                     cold_faults.push(a.saturating_sub(b) as f64);
                 }
+                let rep_faults = faults_before
+                    .zip(faults_after)
+                    .map(|(b, a)| a.saturating_sub(b));
                 assert_eq!(
                     bytes,
                     expected_bytes,
@@ -12822,16 +12850,22 @@ mod tests {
                 let pass = ms <= bar;
                 all_pass &= pass;
                 points.push(format!(
-                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6},\"captured_entry_count\":{captured_entry_count},\"bar_ms\":{bar:.6},\"pass\":{pass}}}",
-                    bytes as f64 / (1024.0 * 1024.0)
+                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6},\"minor_faults\":{},\"captured_entry_count\":{captured_entry_count},\"bar_ms\":{bar:.6},\"pass\":{pass}}}",
+                    bytes as f64 / (1024.0 * 1024.0),
+                    bn_opt(rep_faults.map(|f| f as f64))
                 ));
             }
             if !cold_faults.is_empty() {
                 let cold_min = cold_faults.iter().cloned().fold(f64::INFINITY, f64::min);
+                // At least one full Sigma/2 entry is a fresh mmap per rep. (The
+                // clone destination may be recycled between the command's two
+                // fields, so the full 2*Sigma/2 capture need not all fault; a
+                // warmed rep still faults ~0 and fails this check.)
+                let fresh_bytes = big_value as u64;
                 assert!(
-                    bn_cold_fresh(cold_min, sigma_bytes, page_size),
+                    bn_cold_fresh(cold_min, fresh_bytes, page_size),
                     "g2b two_chain {sigma} MiB: every rep must fault its fresh pages (min minor faults {cold_min} < {})",
-                    0.95 * (sigma_bytes as f64 / page_size as f64)
+                    0.95 * (fresh_bytes as f64 / page_size as f64)
                 );
             }
             out.push(format!(
