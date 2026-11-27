@@ -7,8 +7,11 @@ Pytest-free, like adr10_tests.py:
 
 The prose/consistency/plan tests build their fixtures in memory; the real
 gate-spec is used when it is reachable (ADR10_GATE_SPEC, else the sibling
-artifacts tree).  The r3 cell-state tests write only under
-`ADR10_TEST_SCRATCH` (or the r3 scratch tree), never /tmp.
+artifacts tree, including the pinned
+history/gate-spec.pre-fable-v83-20261126.md).  The r3/r3b cell-state tests
+therefore run with both `ADR10_GATE_SPEC` (the pinned spec of record) and
+`ADR10_FIELD_TABLE` set; they write only under `ADR10_TEST_SCRATCH` (or the
+r3 scratch tree), never /tmp.
 """
 import ast
 import copy
@@ -53,6 +56,7 @@ def gate_spec_path():
     base = ROOT.parent / "artifacts" / "adr-0010" / "c" / "step4"
     candidates.extend([
         base / "gate-spec.md",
+        base / "history" / "gate-spec.pre-fable-v83-20261126.md",
         base / "history" / "gate-spec.pre-fable-v8-20261125.md",
     ])
     for candidate in candidates:
@@ -3053,7 +3057,8 @@ def test_cellstate_three_interruptions_across_restarts_rig_broken():
     root = scratch_dir("interruptions")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
                                boot_id="boot-a", pid=1,
-                               clock=iter(range(1, 1000)).__next__)
+                               clock=iter(range(1, 1000)).__next__,
+                               ctx=golden_ctx())
     for number in (1, 2, 3):
         store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1,
                             attempt_no=number)
@@ -3072,7 +3077,8 @@ def test_cellstate_startup_classifies_by_boot_id_and_recovers():
     root = scratch_dir("startup")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
                                boot_id="boot-a", pid=1,
-                               clock=iter(range(1, 100)).__next__)
+                               clock=iter(range(1, 100)).__next__,
+                               ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     interrupted, recovered = store.startup(current_boot_id="boot-b")
     assert interrupted["payload"]["kind"] == cellstate.POWER_EVENT
@@ -3212,7 +3218,7 @@ def test_cellstate_missing_trailing_newline_keeps_the_anchored_event():
     loaded = real_spec()
     root = scratch_dir("no-trailing-newline")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     events = store.load_events()
     second = store._new_event(cellstate.HEARTBEAT,
@@ -3239,7 +3245,7 @@ def test_cellstate_read_events_never_writes():
     loaded = real_spec()
     root = scratch_dir("read-only")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     events = store.load_events()
     second = store._new_event(cellstate.HEARTBEAT, {"n": 2}, events)
@@ -3260,7 +3266,7 @@ def test_cellstate_torn_tail_is_an_integrity_error_and_writes_nothing():
     loaded = real_spec()
     root = scratch_dir("torn-tail")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     damaged = store.events_path.read_bytes() + b'{"seq":2,"torn":'
     store.events_path.write_bytes(damaged)
@@ -3281,7 +3287,7 @@ def test_cellstate_fold_reports_torn_tail_as_rig_broken():
     loaded = real_spec()
     root = scratch_dir("torn-tail-fold")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     damaged = store.events_path.read_bytes() + b'{"seq":2,"torn":'
     store.events_path.write_bytes(damaged)
@@ -3298,7 +3304,7 @@ def test_cellstate_repair_torn_tail_writes_a_new_file_with_the_repair_event():
     loaded = real_spec()
     root = scratch_dir("repair-new-file")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     original = store.events_path.read_bytes()
     torn = b'{"seq":2,"torn":'
@@ -3326,7 +3332,7 @@ def test_cellstate_dev_startup_repairs_a_torn_tail():
     loaded = real_spec()
     root = scratch_dir("dev-repair")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     damaged = store.events_path.read_bytes() + b'{"seq":2,"torn":'
     store.events_path.write_bytes(damaged)
@@ -3341,7 +3347,7 @@ def test_cellstate_repeated_dev_startup_never_overwrites_a_repair():
     loaded = real_spec()
     root = scratch_dir("dev-repair-twice")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     damaged = store.events_path.read_bytes() + b'{"seq":2,"torn":'
     store.events_path.write_bytes(damaged)
@@ -3364,7 +3370,7 @@ def test_cellstate_gate_startup_torn_tail_returns_rig_broken_and_writes_nothing(
     loaded = real_spec()
     root = scratch_dir("gate-torn-startup")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     damaged = store.events_path.read_bytes() + b'{"seq":2,"torn":'
     store.events_path.write_bytes(damaged)
@@ -3392,7 +3398,7 @@ def test_cellstate_load_events_is_read_only():
     loaded = real_spec()
     root = scratch_dir("load-read-only")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     events = store.load_events()
     second = store._new_event(cellstate.HEARTBEAT, {"n": 2}, events)
@@ -3413,7 +3419,7 @@ def test_cellstate_torn_middle_line_is_an_integrity_error():
     loaded = real_spec()
     root = scratch_dir("torn-middle")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     event1 = store.attempt_start(cells=["c"], engines=["ferrokv-default"],
                                  reps=1)
     event2 = store._new_event(cellstate.HEARTBEAT, {"marker": "target"},
@@ -3438,7 +3444,7 @@ def test_cellstate_read_head_catches_recursion_error():
     loaded = real_spec()
     root = scratch_dir("head-recursion")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.head_path.write_bytes(b'{"seq":1,"sha256":"x"}\n')
     original = cellstate.json.loads
 
@@ -3511,7 +3517,8 @@ def test_cellstate_hash_chain_rejects_reorder_drop_duplicate():
         assert state["integrity"], name
         root = scratch_dir(f"chain-{name}")
         store = cellstate.CellStore(root, loaded, run_id="run",
-                                    group_id="group", boot_id="boot-a", pid=1)
+                                    group_id="group", boot_id="boot-a", pid=1,
+                                    ctx=golden_ctx())
         store.events_path.write_bytes(b"".join(
             cellstate.canonical_json(event) + b"\n" for event in events))
         try:
@@ -3598,7 +3605,7 @@ def test_cellstate_append_takes_an_exclusive_lock():
     loaded = real_spec()
     root = scratch_dir("append-lock")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     calls = []
     original = cellstate.fcntl.flock
 
@@ -3627,7 +3634,7 @@ def test_cellstate_tampered_event_is_an_integrity_error():
 
     root = scratch_dir("tamper")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     lines = store.events_path.read_text().splitlines()
     first = json.loads(lines[0])
@@ -3648,7 +3655,7 @@ sys.path.insert(0, sys.argv[1])
 import adr10_cellstate
 store = adr10_cellstate.CellStore(sys.argv[2], None, run_id="run",
                                   group_id="group", boot_id="boot-a",
-                                  pid=4242)
+                                  pid=4242, ctx={})
 store.write_rep(sys.argv[4], sys.argv[3].encode())
 sys.stdout.write("written\n")
 sys.stdout.flush()
@@ -3671,11 +3678,11 @@ def test_cellstate_crash_between_rep_write_and_event_is_consistent():
     loaded = real_spec()
     root = scratch_dir("crash-quarantine")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     crash_between_rep_and_event(root, "rep-orphan", full_rep_record())
     recovered = store.recover_orphans()
-    assert recovered and recovered[0]["reason"] == "orphan_without_rep_done"
+    assert recovered and recovered[0]["reason"] == "tampered"
     state = store.fold()
     assert state["integrity"] == [], state["integrity"]
     assert state["quarantined"][0]["rep_id"] == "rep-orphan"
@@ -3687,14 +3694,14 @@ def test_cellstate_gate_mode_quarantines_even_with_a_resolver():
     loaded = real_spec()
     root = scratch_dir("crash-gate-quarantine")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     crash_between_rep_and_event(root, "rep-gate", full_rep_record())
     recovered = store.recover_orphans(
         resolver=lambda rep_id: {"cells": ["c"],
                                  "engine": "ferrokv-default",
                                  "attempt_no": 1})
-    assert recovered and recovered[0]["reason"] == "orphan_without_rep_done"
+    assert recovered and recovered[0]["reason"] == "tampered"
     assert recovered[0].get("adopt") is None
     state = store.fold()
     assert state["integrity"] == [], state["integrity"]
@@ -3815,11 +3822,112 @@ def test_cellstate_r3b_rep_done_outcome_mismatch_is_an_integrity_error():
     assert state["cells"]["c"]["state"] == "ERROR"
 
 
+def test_cellstate_r3b_fold_never_adopts_a_caller_descriptor():
+    loaded = real_spec()
+    events = chained_events(cell_event_attempt())
+    descriptor = {
+        "rep_id": "caller-supplied", "sha256": "0" * 64, "adopt": True,
+        "cells": ["c"], "outcome": "VALID", "engine": "ferrokv-default",
+    }
+    state = cellstate.fold(events, loaded, orphans=[descriptor])
+    assert state["integrity"] == [], state["integrity"]
+    assert state["cells"]["c"]["valid"] == {}
+    assert any(item.get("rep_id") == "caller-supplied"
+               for item in state["quarantined"])
+
+
+def test_cellstate_r3b_orphan_adoption_is_a_reverified_event():
+    sp, ctx, rec, derived = _stored_golden_record()
+    root = scratch_dir("r3b-adopted-event")
+    store = cellstate.CellStore(root, sp, run_id="run", group_id="group",
+                                boot_id="boot-a", pid=1, ctx=ctx)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    raw = json.dumps(rec).encode()
+    sha = store.write_rep(F1_REP_ID, raw)
+    recovered = store.recover_orphans(_adopt_resolver)
+    assert recovered and recovered[0]["adopt"] is True
+    events = store.load_events()
+    adopted = [event for event in events
+               if event["type"] == cellstate.ORPHAN_ADOPTED]
+    assert len(adopted) == 1, [event["type"] for event in events]
+    payload = adopted[0]["payload"]
+    assert payload["rep_id"] == F1_REP_ID
+    assert payload["sha256"] == sha
+    assert payload["class"] == derived
+    state = store.fold()
+    assert state["integrity"] == [], state["integrity"]
+    assert state["cells"]["c"]["valid"]["ferrokv-default"] == 1
+    store.write_rep(F1_REP_ID, raw + b"\n")
+    state = store.fold()
+    assert any("orphan_adopted_sha256_mismatch" in item
+               for item in state["integrity"]), state["integrity"]
+    assert state["cells"]["c"]["state"] == "ERROR"
+
+
+def test_cellstate_r3b_fold_is_total_under_malformed_fields():
+    loaded = real_spec()
+    ctx = golden_ctx()
+    base = {"attempt_no": 1, "rep_id": "r", "engine": "ferrokv-default",
+            "cells": ["c"], "outcome": "VALID", "criterion": None}
+    weird = [None, 0, 1, True, 1.5, "", "x", [], ["x"], {}, {"x": 1}]
+    variants = [("non-dict payload", ["not", "a", "dict"])]
+    for field in sorted(base):
+        for value in weird:
+            payload = dict(base)
+            payload[field] = value
+            variants.append((f"{field}={value!r}", payload))
+    root = scratch_dir("r3b-fold-fuzz")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1, ctx=ctx)
+    for name, payload in variants:
+        events = chained_events(cell_event_attempt(), ("rep_done", payload))
+        state = cellstate.fold(events, loaded, ctx=ctx, rep_blobs={})
+        assert isinstance(state, dict), name
+        store.events_path.write_bytes(b"".join(
+            cellstate.canonical_json(event) + b"\n" for event in events))
+        store._write_head(len(events), cellstate.event_digest(events[-1]))
+        state = store.fold()
+        assert isinstance(state, dict), name
+    state = cellstate.fold(
+        chained_events(cell_event_attempt(),
+                       ("rep_done", dict(base, rep_id={"x": 1}))),
+        loaded, ctx=ctx, rep_blobs={})
+    assert any("rep_id is not a string" in item
+               for item in state["integrity"]), state["integrity"]
+
+
+def test_cellstate_r3b_rep_done_naming_a_missing_rep_is_an_integrity_error():
+    loaded = real_spec()
+    root = scratch_dir("r3b-missing-rep")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    store.rep_done("ghostrep", "0" * 64, "VALID", cells=["c"],
+                   engine="ferrokv-default", attempt_no=1)
+    state = store.fold()
+    assert any("rep_done_missing_rep:ghostrep" in item
+               for item in state["integrity"]), state["integrity"]
+    assert state["cells"]["c"]["state"] == "ERROR"
+
+
+def test_cellstate_r3b_ctx_is_required():
+    loaded = real_spec()
+    root = scratch_dir("r3b-ctx-required")
+    for kwargs in ({}, {"ctx": None}):
+        try:
+            cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                                boot_id="boot-a", pid=1, **kwargs)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f"CellStore accepted {kwargs!r}")
+
+
 def test_cellstate_startup_is_the_production_path_and_quarantines():
     loaded = real_spec()
     root = scratch_dir("crash-startup")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
-                               boot_id="boot-a", pid=1)
+                               boot_id="boot-a", pid=1, ctx=golden_ctx())
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
     crash_between_rep_and_event(root, "rep-startup", full_rep_record())
     interrupted, recovered = store.startup(
@@ -3827,7 +3935,7 @@ def test_cellstate_startup_is_the_production_path_and_quarantines():
                                  "engine": "ferrokv-default",
                                  "attempt_no": 1})
     assert interrupted["payload"]["kind"] == cellstate.SAME_BOOT_ABORT
-    assert recovered and recovered[0]["reason"] == "orphan_without_rep_done"
+    assert recovered and recovered[0]["reason"] == "tampered"
     assert recovered[0].get("adopt") is None
     state = store.fold()
     assert state["integrity"] == [], state["integrity"]
