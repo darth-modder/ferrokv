@@ -534,32 +534,20 @@ impl Server {
         out
     }
 
+    // port of valkey-9.1.2 server.c:genValkeyInfoString (keyspace section,
+    // server.c:6735-6751): keys/expires/keys_with_volatile_items are O(1)
+    // table sizes and avg_ttl is the running estimate the active-expire
+    // sampler keeps (`expire.c:activeExpireCycle`, expire.c:52-53 and
+    // 270-396). This function never walks the keyspace.
     fn info_keyspace(&mut self) -> String {
         let mut out = String::from("# Keyspace\r\n");
-        let now_ms = self.now_ms;
         for index in 0..DB_COUNT {
             let db = self.store.db(index as u32).unwrap();
             let keys = db.len();
             let volatile = db.volatile_count();
-            let (mut expires, mut total_ttl) = (0usize, 0i64);
-            let mut cursor = 0;
-            loop {
-                cursor = db.scan_keys(cursor, |db, key| {
-                    if let Some(deadline) = db.expire(key) {
-                        expires += 1;
-                        total_ttl += (deadline - now_ms).max(0);
-                    }
-                });
-                if cursor == 0 {
-                    break;
-                }
-            }
+            let expires = db.expire_count();
+            let avg_ttl = db.avg_ttl();
             if keys > 0 || expires > 0 {
-                let avg_ttl = if expires == 0 {
-                    0
-                } else {
-                    total_ttl / expires as i64
-                };
                 let _ = write!(
                     out,
                     "db{index}:keys={keys},expires={expires},avg_ttl={avg_ttl},keys_with_volatile_items={volatile}\r\n"
@@ -567,5 +555,119 @@ impl Server {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod keyspace_info_tests {
+    use super::*;
+    #[cfg(not(debug_assertions))]
+    use std::time::{Duration, Instant};
+
+    fn seed(server: &mut Server, n: u32, ttl_ms: Option<i64>) {
+        let now = server.now_ms;
+        let db = server.store.db(0).unwrap();
+        for i in 0..n {
+            let key = format!("key:{i}");
+            let expire = ttl_ms.map(|ttl| now + ttl);
+            db.set(key.as_bytes(), b"v", expire);
+        }
+    }
+
+    // RED (release): INFO's default sections on 1,000,000 keys stay O(1).
+    // The old keyspace section walked every key and did a TTL lookup per key.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn keyspace_info_on_a_million_keys_completes_within_a_millisecond() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        seed(&mut server, 1_000_000, Some(60_000));
+        // Warm the allocator and the text formatting; the sample is the median
+        // of five calls, which stays well clear of scheduler noise while the
+        // old O(N) section took seconds on this dataset.
+        let info = vec![b"INFO".to_vec()];
+        let _ = server.info(false, &info);
+        let mut samples = [Duration::ZERO; 5];
+        for sample in &mut samples {
+            let started = Instant::now();
+            let reply = server.info(false, &info);
+            *sample = started.elapsed();
+            let text = String::from_utf8_lossy(&reply);
+            assert!(
+                text.contains("db0:keys=1000000,expires=1000000"),
+                "unexpected keyspace line: {text}"
+            );
+        }
+        samples.sort_unstable();
+        let median = samples[samples.len() / 2];
+        assert!(
+            median <= Duration::from_millis(1),
+            "INFO on 1,000,000 keys took {median:?} (median)"
+        );
+    }
+
+    // Debug: the section's work is independent of the key count. The old code
+    // did one `Db::expire` lookup per key (plus a full scan), so this counter
+    // would equal the key count there and stay zero here.
+    #[test]
+    fn keyspace_info_does_not_lookup_each_key() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        let n = 10_000u32;
+        seed(&mut server, n, Some(60_000));
+        server.store.db(0).unwrap().reset_expire_lookups();
+        let text = server.info_keyspace();
+        assert_eq!(
+            server.store.db(0).unwrap().expire_lookups(),
+            0,
+            "INFO keyspace must not do a per-key TTL lookup"
+        );
+        assert!(
+            text.contains(&format!(
+                "db0:keys={n},expires={n},avg_ttl=0,keys_with_volatile_items=0"
+            )),
+            "unexpected keyspace line: {text}"
+        );
+    }
+
+    // The avg_ttl estimate is maintained by the active-expire sampler, exactly
+    // where Valkey keeps it; INFO only reads it (no walk, no lookups).
+    #[test]
+    fn active_expire_updates_the_keyspace_avg_ttl_estimate() {
+        let mut server = Server::new();
+        server.now_ms = 1_000_000;
+        let ttl = 10_000;
+        seed(&mut server, 200, Some(ttl));
+        for _ in 0..10 {
+            server.expire_cycle(true);
+            if server.store.db(0).unwrap().avg_ttl() > 0 {
+                break;
+            }
+        }
+        let avg = server.store.db(0).unwrap().avg_ttl();
+        assert!(
+            (9_000..=ttl).contains(&avg),
+            "expected an avg_ttl near {ttl}, got {avg}"
+        );
+
+        server.store.db(0).unwrap().reset_expire_lookups();
+        let text = server.info_keyspace();
+        assert_eq!(server.store.db(0).unwrap().expire_lookups(), 0);
+        assert!(
+            text.contains(&format!("avg_ttl={avg}")),
+            "INFO should read the estimate directly: {text}"
+        );
+
+        server.now_ms += ttl + 1;
+        for _ in 0..100 {
+            if server.store.db(0).unwrap().expire_count() == 0 {
+                break;
+            }
+            server.expire_cycle(true);
+        }
+        assert_eq!(server.store.db(0).unwrap().expire_count(), 0);
+        // A cycle that sees the empty expires index clears the running estimate.
+        server.expire_cycle(true);
+        assert_eq!(server.store.db(0).unwrap().avg_ttl(), 0);
     }
 }

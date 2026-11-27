@@ -474,6 +474,10 @@ tests=(
   thread_bgsave_start_attach_and_clone_done_observability
   real_network_loop_advances_eventloop_metrics
   thread_info_reports_snapshot_retired_bytes_peak
+  # INFO keyspace O(1) fix: release timing, debug lookup counter, avg_ttl sampler.
+  keyspace_info_on_a_million_keys_completes_within_a_millisecond
+  keyspace_info_does_not_lookup_each_key
+  active_expire_updates_the_keyspace_avg_ttl_estimate
   # ADR-0010 (c) 4b fix1b: Fable amendment counters.
   view_pump_calls_are_tick_only_and_wait_calls_separate
   snapshot_pump_calls_are_tick_only_and_wait_calls_separate

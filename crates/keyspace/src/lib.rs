@@ -734,6 +734,16 @@ pub struct Db {
     owner: view::Owner,
     keys: HashTable,
     expires: HashTable,
+    /// `INFO keyspace` `avg_ttl` estimate (port of valkey-9.1.2
+    /// `serverDb.expiry[KEYS].avg_ttl`): a running value the active-expire
+    /// sampler folds samples into (`expire.c:activeExpireCycle`, the
+    /// `avg_ttl_factor` table at expire.c:52-53 and the blend at
+    /// expire.c:370-396). INFO reads it, so the read never walks the keyspace.
+    avg_ttl: i64,
+    /// Test hook: calls to [`Db::expire`] so far. The keyspace INFO regression
+    /// test resets this and asserts INFO performs no per-key TTL lookups.
+    #[cfg(any(test, feature = "test-hooks"))]
+    expire_lookups: u64,
     /// Keys whose hash tracks field expiry (port of valkey-9.1.2
     /// `serverDb.keys_with_volatile_items`): a dense vec of key bytes (no
     /// hash-table slack, no per-key heap for short keys). Each tracked hash
@@ -834,6 +844,9 @@ impl Db {
             owner,
             keys: HashTable::new(),
             expires: HashTable::new(),
+            avg_ttl: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            expire_lookups: 0,
             volatile_keys: volatile_index::VolatileKeys::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             volatile_early_returns: 0,
@@ -1002,6 +1015,45 @@ impl Db {
     }
     pub fn expire_count(&self) -> usize {
         self.expires.len()
+    }
+    /// The running `avg_ttl` estimate `INFO keyspace` reports.
+    /// port of valkey-9.1.2 server.c:genValkeyInfoString (keyspace) reads
+    /// `db->expiry[KEYS].avg_ttl` (server.c:6748-6749); the value is O(1).
+    pub fn avg_ttl(&self) -> i64 {
+        self.avg_ttl
+    }
+    /// Folds one active-expire TTL sample into the running estimate.
+    /// port of valkey-9.1.2 expire.c:activeExpireCycle: the `avg_ttl_factor`
+    /// table is expire.c:52-53 and the blend is expire.c:374-394; `times` is
+    /// Valkey's `update_avg_ttl_times` (1..=16).
+    pub fn observe_avg_ttl(&mut self, sample: i64, times: usize) {
+        if self.avg_ttl == 0 {
+            self.avg_ttl = sample;
+            return;
+        }
+        const AVG_TTL_FACTOR: [f64; 16] = [
+            0.98, 0.9604, 0.941192, 0.922368, 0.903921, 0.885842, 0.868126, 0.850763, 0.833748,
+            0.817073, 0.800731, 0.784717, 0.769022, 0.753642, 0.738569, 0.723798,
+        ];
+        let factor = AVG_TTL_FACTOR[times.clamp(1, 16) - 1];
+        self.avg_ttl = sample + ((self.avg_ttl - sample) as f64 * factor) as i64;
+    }
+    /// Clears the estimate when the DB has no expiring keys.
+    /// port of valkey-9.1.2 expire.c:activeExpireCycle (`avg_ttl = 0` when
+    /// `kvstoreSize(db->expires) == 0`, expire.c:311-313).
+    pub fn reset_avg_ttl(&mut self) {
+        self.avg_ttl = 0;
+    }
+    /// Test hook: `Db::expire` calls so far. The INFO keyspace regression test
+    /// resets it and asserts the section performs no per-key TTL lookup.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reset_expire_lookups(&mut self) {
+        self.expire_lookups = 0;
+    }
+    /// Test hook: see [`Db::reset_expire_lookups`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn expire_lookups(&self) -> u64 {
+        self.expire_lookups
     }
     // port of valkey-9.1.2 db.c:dbTrackKeyWithVolatileItems
     /// Records that `key` holds a value with volatile (expiring sub-)items.
@@ -1660,6 +1712,10 @@ impl Db {
         unsafe { entry.value_bytes() }
     }
     pub fn expire(&mut self, key: &[u8]) -> Option<i64> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.expire_lookups += 1;
+        }
         self.keys.get(key).and_then(EntryPtr::expire)
     }
     pub fn encoding(&mut self, key: &[u8]) -> Option<Encoding> {

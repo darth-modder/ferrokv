@@ -732,14 +732,37 @@ impl Server {
         let mut visited_dbs = 0;
         while visited_dbs < DB_COUNT {
             let i = self.expire_db_cursor;
+            // port of valkey-9.1.2 expire.c:activeExpireCycle: an empty expires
+            // index clears the running avg_ttl estimate (expire.c:311-313).
+            if self
+                .store
+                .db(i as u32)
+                .expect("database index")
+                .expire_count()
+                == 0
+            {
+                self.store
+                    .db(i as u32)
+                    .expect("database index")
+                    .reset_avg_ttl();
+            }
             let (mut db_sampled, mut db_expired, mut buckets) = (0usize, 0usize, 0usize);
+            // port of valkey-9.1.2 expire.c:activeExpireCycle (expireScanData
+            // `ttl_sum`/`ttl_samples` and `update_avg_ttl_times`, expire.c:130-160,
+            // 337-398): accumulate the TTLs of keys not yet expired and fold a
+            // sample into the DB's running avg_ttl estimate (expire.c:52-53).
+            // INFO reads the estimate, so no keyspace walk is needed.
+            let (mut ttl_sum, mut ttl_samples, mut update_avg_ttl_times) = (0i64, 0usize, 0usize);
+            let mut iteration = 0usize;
             let db_done = loop {
                 if started.elapsed() >= budget {
                     self.expire_time_limit_exit = true;
                     break false;
                 }
+                iteration += 1;
                 let mut expired = Vec::new();
                 let sampled_before = db_sampled;
+                let origin_ttl_samples = ttl_samples;
                 self.expire_cursors[i] = self
                     .store
                     .db(i as u32)
@@ -749,6 +772,10 @@ impl Server {
                         if expiry::is_due(deadline, now) {
                             db_expired += 1;
                             expired.push(key.to_vec());
+                        } else {
+                            // Keys yet not expired feed the average (expire.c:154-158).
+                            ttl_sum += deadline - now;
+                            ttl_samples += 1;
                         }
                     });
                 buckets += 1;
@@ -764,11 +791,26 @@ impl Server {
                     self.propagation_db = i as u32;
                     self.key_deleted(i as u32, key, notify::EXPIRED, false);
                 }
+                if ttl_samples > origin_ttl_samples {
+                    update_avg_ttl_times += 1;
+                }
                 let cursor_done = self.expire_cursors[i] == 0;
                 let enough_samples = db_sampled >= 20;
                 let acceptable_stale = enough_samples && db_expired * 4 <= db_sampled;
                 let sample_limit = db_sampled >= 20 || buckets >= 200;
-                if cursor_done || acceptable_stale || sample_limit {
+                let stop = cursor_done || acceptable_stale || sample_limit;
+                // Update every 16 iterations or on the way out (expire.c:367-398).
+                if ((iteration & 0xf) == 0 || stop) && ttl_samples > 0 {
+                    let sample_avg = ttl_sum / ttl_samples as i64;
+                    self.store
+                        .db(i as u32)
+                        .expect("database index")
+                        .observe_avg_ttl(sample_avg, update_avg_ttl_times);
+                    update_avg_ttl_times = 0;
+                    ttl_sum = 0;
+                    ttl_samples = 0;
+                }
+                if stop {
                     break cursor_done;
                 }
             };
