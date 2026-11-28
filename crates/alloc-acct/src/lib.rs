@@ -325,6 +325,77 @@ mod tests {
         #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
         assert_eq!(name, "libc", "got {name}");
     }
+
+    /// B12 (4c fix round 1): print the runtime `opt.*` values of the jemalloc
+    /// this build ships. Printer only; ignores failures of individual reads.
+    #[cfg(feature = "jemalloc")]
+    #[test]
+    #[ignore = "B12 report printer; run explicitly with --ignored --nocapture"]
+    fn print_jemalloc_runtime_opts() {
+        use std::ffi::CStr;
+        use std::mem::size_of;
+        use std::os::raw::c_void;
+
+        unsafe fn get_bool(name: &CStr) -> Option<bool> {
+            let mut v: bool = false;
+            let mut len = size_of::<bool>();
+            let rc = unsafe {
+                tikv_jemalloc_sys::mallctl(
+                    name.as_ptr(),
+                    (&mut v as *mut bool).cast::<c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (rc == 0).then_some(v)
+        }
+        unsafe fn get_ssize(name: &CStr) -> Option<isize> {
+            let mut v: isize = 0;
+            let mut len = size_of::<isize>();
+            let rc = unsafe {
+                tikv_jemalloc_sys::mallctl(
+                    name.as_ptr(),
+                    (&mut v as *mut isize).cast::<c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (rc == 0).then_some(v)
+        }
+        unsafe fn get_str(name: &CStr) -> Option<String> {
+            let mut buf = [0u8; 64];
+            let mut len = buf.len();
+            let rc = unsafe {
+                tikv_jemalloc_sys::mallctl(
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return None;
+            }
+            Some(
+                unsafe { CStr::from_ptr(buf.as_ptr().cast()) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+        println!("allocator_name={}", allocator_name());
+        println!("opt.thp={:?}", unsafe { get_str(c"opt.thp") });
+        println!("opt.retain={:?}", unsafe { get_bool(c"opt.retain") });
+        println!("opt.dirty_decay_ms={:?}", unsafe {
+            get_ssize(c"opt.dirty_decay_ms")
+        });
+        println!("opt.muzzy_decay_ms={:?}", unsafe {
+            get_ssize(c"opt.muzzy_decay_ms")
+        });
+        println!("background_thread={:?}", jemalloc_background_thread());
+    }
     // Each test uses its own accounting slots (tests run on their own threads), so the
     // assertions do not depend on what other tests allocate concurrently.
     #[test]
