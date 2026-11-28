@@ -15,6 +15,7 @@ import ast
 import contextlib
 import copy
 import csv
+import hashlib
 import importlib.util
 import io
 import json
@@ -53,6 +54,7 @@ sampler = load("adr10_sampler")
 proc = load("adr10_proc")
 evaluation = load("adr10_eval")
 adapters = load("adr10_adapters")
+engine = load("adr10_engine")
 
 
 def gate_spec_path():
@@ -6670,6 +6672,302 @@ def test_r7_bracket_start_refuses_an_existing_ready_for_the_nonce():
         runner.child.kill()
         raise AssertionError("a pre-existing nonce ready file was accepted")
     assert outer.read_text() == "stale\n"
+
+
+# ---------------------------------------------------------------------------
+# r8: engine lifecycle
+# ---------------------------------------------------------------------------
+class _R8Client:
+    def __init__(self, cmd=None, cmd_raw=None):
+        self._cmd = cmd or (lambda *args: b"")
+        self._raw = cmd_raw or (lambda *args: (b"", b""))
+        self.calls = []
+
+    def cmd(self, *args):
+        self.calls.append(tuple(args))
+        return self._cmd(*args)
+
+    def cmd_raw(self, *args):
+        self.calls.append(tuple(args))
+        return self._raw(*args)
+
+
+def _r8_session(directory):
+    session = engine.EngineSession.__new__(engine.EngineSession)
+    session.rep_dir = Path(directory).resolve()
+    session.engine = "ferrokv-default"
+    session.input_inode = None
+    session.input_sha256 = None
+    session.t = {}
+    session._oom_start = engine._oom_kill()
+    return session
+
+
+def test_r8_info_sections_are_allowlisted():
+    assert engine.sections_for() == ("server", "memory", "persistence", "stats")
+    assert engine.sections_for(post=True) == (
+        "memory", "persistence", "stats")
+    assert engine.sections_for(commandstats=True)[-1] == "commandstats"
+    for name in ("keyspace", "everything", "all", "default"):
+        assert name not in engine.ALLOWED_INFO_SECTIONS
+    # A forbidden section cannot be smuggled in through the helper.
+    original = engine.INFO_PRE_SECTIONS
+    try:
+        engine.INFO_PRE_SECTIONS = ("server", "keyspace")
+        try:
+            engine.sections_for()
+        except engine.EngineError:
+            pass
+        else:
+            raise AssertionError("a forbidden INFO section was accepted")
+    finally:
+        engine.INFO_PRE_SECTIONS = original
+
+
+def test_r8_engine_argv_matches_the_design():
+    common = engine.engine_argv("ferrokv-thread", "/bin/ferrokv", "/d", 7000)
+    assert common[:1] == ["/bin/ferrokv"]
+    for flag in ("--port", "--dir", "--dbfilename", "--save", "--appendonly",
+                 "--enable-debug-command"):
+        assert flag in common, common
+    assert common[common.index("--dbfilename") + 1] == "dump.rdb"
+    assert common[common.index("--save") + 1] == ""
+    assert common[common.index("--appendonly") + 1] == "no"
+    assert common[common.index("--enable-debug-command") + 1] == "local"
+    assert "--io-threads" not in common
+    valkey = engine.engine_argv("valkey", "/bin/valkey", "/d", 7000)
+    assert valkey[valkey.index("--io-threads") + 1] == "1"
+
+
+def test_r8_prepare_input_is_a_fresh_hashed_copy():
+    cache = scratch_dir("r8-copy-cache")
+    source = cache / "cache.rdb"
+    source.write_bytes(b"manifest-bytes")
+    expected = hashlib.sha256(source.read_bytes()).hexdigest()
+    target = cache / "rep"
+    session = _r8_session(target)
+    got = session.prepare_input(source, expected)
+    assert got["copy_sha256"] == expected
+    assert (target / "dump.rdb").read_bytes() == source.read_bytes()
+    # A second call over the same rep must never reuse the first dump.
+    try:
+        session.prepare_input(source, expected)
+    except engine.EngineError:
+        pass
+    else:
+        raise AssertionError("a stale dump.rdb was accepted")
+    # A manifest sha mismatch is C4 ERROR.
+    other = cache / "other"
+    bad = _r8_session(other)
+    try:
+        bad.prepare_input(source, "0" * 64)
+    except engine.EngineError:
+        pass
+    else:
+        raise AssertionError("a wrong copy sha was accepted")
+
+
+def test_r8_dump_inode_differs_but_sha_may_equal_the_input():
+    directory = scratch_dir("r8-inode-sha")
+    session = _r8_session(directory)
+    payload = b"identical-content"
+    (directory / "dump.rdb").write_bytes(payload)
+    renamed = session.rename_input()
+    assert not (directory / "dump.rdb").exists()
+    assert (directory / "input.rdb").read_bytes() == payload
+    # FQ-11: a fresh file with the same bytes is fine; only the inode differs.
+    (directory / "dump.rdb").write_bytes(payload)
+    dump = session.capture_dump("A")
+    assert dump["sha256"] == renamed["input_sha256"] == hashlib.sha256(
+        payload).hexdigest()
+    assert dump["inode"] != dump["input_inode"]
+    assert dump["absent_before"] is True
+    assert dump["bytes"] == len(payload)
+    # A hard link is the same inode: C13 ERROR, never a pass.
+    directory2 = scratch_dir("r8-inode-same")
+    session2 = _r8_session(directory2)
+    (directory2 / "dump.rdb").write_bytes(b"x")
+    session2.rename_input()
+    os.link(directory2 / "input.rdb", directory2 / "dump.rdb")
+    try:
+        session2.capture_dump("B")
+    except engine.EngineError:
+        pass
+    else:
+        raise AssertionError("a dump with the input inode was accepted")
+
+
+def test_r8_bgsave_requires_background_saving_started():
+    ok = _R8Client(cmd=lambda *args: b"Background saving started")
+    session = _r8_session(scratch_dir("r8-bgsave"))
+    session.connect = lambda: ok
+    got = session.bgsave()
+    assert got["reply"] == "Background saving started"
+    assert got["rtt_ms"] >= 0.0
+    for reply in (engine.dataset.Err(b"ERR background save already in "
+                                     b"progress"), b"OK"):
+        bad = _R8Client(cmd=lambda *args, reply=reply: reply)
+        session.connect = lambda bad=bad: bad
+        try:
+            session.bgsave()
+        except engine.BgsaveError:
+            pass
+        else:
+            raise AssertionError(f"BGSAVE reply {reply!r} was accepted")
+
+
+def test_r8_info_capture_pins_the_raw_text_and_sections():
+    payload = b"# Server\r\nprocess_id:42\r\n"
+    stub = _R8Client(cmd_raw=lambda *args: (b"$x\r\n" + payload, payload))
+    session = _r8_session(scratch_dir("r8-info-capture"))
+    session.connect = lambda: stub
+    path = session.rep_dir / "info_pre.txt"
+    got = session.capture_info(path)
+    assert path.read_bytes() == payload
+    assert got["sha256"] == engine.sha256_bytes(payload)
+    assert got["fields"]["process_id"] == "42"
+    assert stub.calls[-1] == ("INFO", "server", "memory", "persistence",
+                              "stats")
+    try:
+        session.capture_info(path)
+    except engine.EngineError:
+        pass
+    else:
+        raise AssertionError("an existing INFO capture was overwritten")
+
+
+def test_r8_config_get_pins_the_verbatim_reply():
+    raw = b"*2\r\n$4\r\nsave\r\n$0\r\n\r\n"
+    stub = _R8Client(cmd_raw=lambda *args: (raw, [b"save", b""]))
+    session = _r8_session(scratch_dir("r8-config-get"))
+    session.connect = lambda: stub
+    got = session.capture_config_get(session.rep_dir / "config_get.resp")
+    assert (session.rep_dir / "config_get.resp").read_bytes() == raw
+    assert got["sha256"] == engine.sha256_bytes(raw)
+    assert got["values"] == {"save": ""}
+    assert stub.calls[-1][:2] == ("CONFIG", "GET")
+    for key in ("save", "appendonly", "io-threads", "dir", "dbfilename",
+                "enable-debug-command"):
+        assert key in stub.calls[-1]
+
+
+def test_r8_verify_config_checks_the_frozen_values():
+    session = _r8_session(scratch_dir("r8-config-verify"))
+    good = {"save": "", "appendonly": "no", "dbfilename": "dump.rdb",
+            "dir": str(session.rep_dir), "enable-debug-command": "local"}
+    session.verify_config(good)
+    for key, value in (("save", "x"), ("appendonly", "yes"),
+                       ("dbfilename", "other.rdb"), ("dir", "/elsewhere"),
+                       ("enable-debug-command", "no")):
+        bad = dict(good)
+        bad[key] = value
+        try:
+            session.verify_config(bad)
+        except engine.EngineError:
+            pass
+        else:
+            raise AssertionError(f"bad CONFIG {key}={value!r} accepted")
+
+
+def test_r8_shutdown_classifies_timeout_and_clean_exit():
+    directory = scratch_dir("r8-shutdown")
+    supervisor = proc.ProcSupervisor(directory / "supervised")
+    script = directory / "child.py"
+    script.write_text(
+        "import signal,sys,time\n"
+        "def _clean(*_a):\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[2] == 'clean':\n"
+        "    signal.signal(signal.SIGTERM, _clean)\n"
+        "else:\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open(sys.argv[1], 'w').write('ready\\n')\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n")
+
+    def start(mode, ready):
+        child = supervisor.spawn(
+            "engine", [sys.executable, str(script), str(ready), mode],
+            affinity=sorted(os.sched_getaffinity(0))[:1])
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if time.monotonic() >= deadline:
+                child.kill()
+                raise AssertionError("fake engine child never became ready")
+            time.sleep(0.01)
+        return child
+
+    clean = start("clean", directory / "clean.ready")
+    session = _r8_session(directory)
+    session.child = clean
+    session.client = None
+    got = session.shutdown(timeout=10)
+    assert got["expected"] is True and got["returncode"] == 0, got
+    stuck = start("stuck", directory / "stuck.ready")
+    session2 = _r8_session(directory)
+    session2.child = stuck
+    session2.client = None
+    got = session2.shutdown(timeout=0.2)
+    assert got["expected"] is False and got["signal"] == 9, got
+
+
+def test_r7_bracket_start_refuses_a_missing_ready_parent():
+    directory = scratch_dir("r7-bracket-missing-parent")
+    script = _r7_fake_bracket(directory)
+    cores = sorted(os.sched_getaffinity(0))
+    missing = directory / "absent" / "ready"
+    runner = adapters.BracketRunner(
+        proc.ProcSupervisor(directory / "supervised"),
+        sampler_path=script, roots=[os.getpid()], rig_pid=os.getpid(),
+        ready_file=missing, stop_file=directory / "stop", spec="/s/spec.md",
+        spec_sha256="a" * 64, series_out=directory / "series.csv",
+        affinity={cores[0]}, log_path=missing.with_name("bracket.log"))
+    try:
+        runner.start(timeout=5)
+    except adapters.BracketRunError:
+        pass
+    else:
+        runner.child.kill()
+        raise AssertionError("a missing ready parent was not a BracketRunError")
+
+
+def test_r7_bracket_stop_uses_the_nonce_and_refuses_a_stale_stop():
+    directory = scratch_dir("r7-bracket-stop-nonce")
+    script = _r7_fake_bracket(directory)
+    cores = sorted(os.sched_getaffinity(0))
+    nonce = "stop-nonce"
+    stale = adapters.bracket_stop_path(directory / "stop", nonce)
+    stale.write_text("old\n")
+    runner = adapters.BracketRunner(
+        proc.ProcSupervisor(directory / "supervised"),
+        sampler_path=script, roots=[os.getpid()], rig_pid=os.getpid(),
+        ready_file=directory / "ready", stop_file=directory / "stop",
+        spec="/s/spec.md", spec_sha256="a" * 64,
+        series_out=directory / "series.csv", affinity={cores[0]},
+        log_path=directory / "bracket.log", nonce=nonce)
+    try:
+        runner.start(timeout=5)
+    except adapters.BracketRunError:
+        pass
+    else:
+        runner.child.kill()
+        raise AssertionError("a stale nonce stop file was accepted")
+    assert stale.read_text() == "old\n"
+
+
+def test_r7_non_monotonic_sampler_csv_is_an_adapter_error():
+    rec = _r7_memory_record()
+    rows = _r7_memory_rows()
+    measured = [index for index, row in enumerate(rows)
+                if row.get("probe") != "1"]
+    first, second = measured[0], measured[1]
+    rows[first], rows[second] = rows[second], rows[first]
+    try:
+        adapters.memory_windows(rec, rows)
+    except adapters.AdapterError:
+        pass
+    else:
+        raise AssertionError("a non-monotonic sampler CSV was accepted")
 
 
 def main():

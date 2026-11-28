@@ -128,16 +128,19 @@ def _is_probe(row):
 
 
 def _timed_rows(rows):
-    """(grid_ns, row, missed) for every grid row, sorted by grid time.
+    """(grid_ns, row, missed) for every grid row, in file order.
 
     Marked pre-grid probe rows are skipped: they are idle RTT samples, not
     grid ticks.  Measured rows carry `tick_monotonic_ns`, the point the
     sampler takes immediately before the parent read.  A missed row carries
     only the grid's own `grid_monotonic_ns` (`start + grid * interval` on
     CLOCK_MONOTONIC, the same clock as `tick_ns`), so no `elapsed_ms`
-    reconstruction is used.
+    reconstruction is used.  The sampler writes its rows in grid order; a row
+    that does not advance the instant is a corrupt CSV and an `AdapterError`
+    (never silently re-sorted, which would hide a duplicated or replayed row).
     """
     timed = []
+    previous = None
     for row in rows:
         if _is_probe(row):
             continue
@@ -155,8 +158,11 @@ def _timed_rows(rows):
         except (TypeError, ValueError):
             raise AdapterError(
                 f"row has a non-integer grid instant: {text!r}")
+        if previous is not None and tick <= previous:
+            raise AdapterError(
+                f"sampler CSV is not monotonic: {tick} after {previous}")
+        previous = tick
         timed.append((tick, row, missed))
-    timed.sort(key=lambda item: item[0])
     return timed
 
 
@@ -570,6 +576,12 @@ def bracket_inner_ready_path(base, nonce):
     return base.with_name(f"{base.name}.inner.{nonce}")
 
 
+def bracket_stop_path(base, nonce):
+    """The per-start stop path (never reused; created with O_EXCL)."""
+    base = Path(base)
+    return base.with_name(f"{base.name}.{nonce}")
+
+
 # The bracket is spawned through this tiny relay so the *bracket process*
 # records its own PID plus the per-start nonce once the sampler is ready, and
 # the sampler's bare "READY" line never leaks into the result log.  The
@@ -662,10 +674,13 @@ class BracketRunner:
     `--series-out` is always passed (the per-PID series is
     `host_load_sample` evidence).
 
-    Every `start()` reserves a fresh ready path that contains a per-start
-    nonce and a fresh log, both created with O_EXCL (an existing path is an
-    error, never removed).  The bracket writes its own PID and that nonce into
-    the ready file; `start()` returns only when the content matches.
+    Every `start()` reserves a fresh ready path and a fresh stop path, both
+    carrying the same per-start nonce, plus a fresh log.  The log and ready
+    file are created with O_EXCL here; the stop file is created with O_EXCL by
+    `stop()` (creating it at start would stop the bracket immediately).  An
+    existing path is an error, never removed.  The bracket writes its own PID
+    and that nonce into the ready file; `start()` returns only when the
+    content matches.
     """
 
     def __init__(self, supervisor, *, sampler_path, roots, rig_pid,
@@ -690,27 +705,39 @@ class BracketRunner:
             self.series_out.with_suffix(".log")
         self.nonce = nonce
         self.ready_path = None
+        self.stop_path = None
         self.sampler_ready_path = None
         self.child = None
         self.observed_affinity = None
 
-    def _sampler_argv(self, ready_file):
+    def _sampler_argv(self, ready_file, stop_file):
         return bracket_argv(
             self.sampler_path, self.roots, self.rig_pid, ready_file,
-            self.stop_file, self.spec, self.spec_sha256,
+            stop_file, self.spec, self.spec_sha256,
             bracket_seconds=self.bracket_seconds,
             inconclusive_prior=self.inconclusive_prior,
             series_out=self.series_out)
 
     def argv(self):
-        return self._sampler_argv(self.ready_file)
+        stop_file = self.stop_path or self.stop_file
+        return self._sampler_argv(self.ready_file, stop_file)
 
-    def _launcher_argv(self, outer, inner):
+    def _launcher_argv(self, outer, inner, stop_path):
         return [sys.executable, "-I", "-c", _BRACKET_LAUNCHER,
                 "--ready-file", str(outer),
                 "--ready-nonce", self.nonce,
                 "--inner-ready", str(inner),
-                "--"] + self._sampler_argv(inner)
+                "--"] + self._sampler_argv(inner, stop_path)
+
+    def _create_exclusive(self, path, what):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            raise BracketRunError(f"{path}: {what} already exists")
+        except OSError as exc:
+            raise BracketRunError(f"{path}: cannot create {what}: {exc}")
+        else:
+            os.close(fd)
 
     def _fresh_nonce(self):
         if self.nonce is not None:
@@ -723,25 +750,17 @@ class BracketRunner:
         self.nonce = nonce
         outer = bracket_ready_path(self.ready_file, nonce)
         inner = bracket_inner_ready_path(self.ready_file, nonce)
-        try:
-            fd = os.open(self.log_path,
-                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
+        stop_path = bracket_stop_path(self.stop_file, nonce)
+        if stop_path.exists():
             raise BracketRunError(
-                f"{self.log_path}: bracket log already exists")
-        else:
-            os.close(fd)
-        try:
-            fd = os.open(outer, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            raise BracketRunError(
-                f"{outer}: bracket ready file already exists")
-        else:
-            os.close(fd)
+                f"{stop_path}: bracket stop file already exists")
+        self._create_exclusive(self.log_path, "bracket log")
+        self._create_exclusive(outer, "bracket ready file")
         self.ready_path = outer
+        self.stop_path = stop_path
         self.sampler_ready_path = inner
         self.child = self.supervisor.spawn(
-            "bracket", self._launcher_argv(outer, inner),
+            "bracket", self._launcher_argv(outer, inner, stop_path),
             affinity=self.affinity, log_path=self.log_path)
         expected = f"{self.child.pid} {nonce}\n"
         deadline = time.monotonic() + timeout
@@ -779,7 +798,14 @@ class BracketRunner:
     def stop(self, timeout=None):
         if self.child is None:
             raise BracketRunError("the bracket was not started")
-        self.stop_file.write_text("stop\n")
+        self._create_exclusive(self.stop_path, "bracket stop file")
+        try:
+            with open(self.stop_path, "w") as handle:
+                handle.write("stop\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise BracketRunError(f"{self.stop_path}: cannot stop: {exc}")
         return self.wait(timeout=timeout)
 
     def wait(self, timeout=None):
