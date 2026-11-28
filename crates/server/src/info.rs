@@ -697,9 +697,17 @@ mod keyspace_info_tests {
     // Structural, not timed: every INFO section must be O(1) in the key count.
     // The section names come from the server's own `ALL_SECTIONS` table, which
     // `info()` iterates for `all`/`everything`, so a section added later is
-    // covered automatically. The old keyspace section did one `Db::expire` per
-    // key (and a full scan); with 10,000 TTL keys both counters would be far
-    // from zero there.
+    // covered automatically. The counters are bumped by the one `KeyTable`
+    // wrapper around `Db::keys`/`Db::expires`, so every per-key read, write and
+    // scan step is counted without a per-accessor hook. The old keyspace
+    // section did one `Db::expire` per key (and a full scan); with 10,000 TTL
+    // keys both counters would be far from zero there.
+    //
+    // Scope limit, accepted: `Clients` computes `total_watched_keys`/
+    // `total_blocking_keys` as `sum(map.len())` over the client maps
+    // (`watch.rs`, `blocked.rs`), which is O(DB_COUNT) map lengths, not a key
+    // walk. A `Db` counter cannot see it; it is not a keyspace scan and cannot
+    // grow with the key count, so it is deliberately out of this guard.
     #[test]
     fn info_sections_touch_no_keys() {
         let mut server = Server::new();
