@@ -2,7 +2,7 @@
 """ADR-0010 (c) step 4e: G2 host-noise control process.
 
 Sleeps `--interval-ms` in a loop and records every gap greater than `--gap-ms`
-with its timestamp (gate-spec §2.7 `control_gap`; YAML
+with its absolute CLOCK_MONOTONIC bounds (gate-spec §2.7 `control_gap`; YAML
 `common.void.criteria.control_gap`). Both are required arguments: the gate's
 1 ms / 2 ms values must not live as code defaults.
 
@@ -15,8 +15,9 @@ Usage:
   adr10_control_gap.py --out gaps.csv --interval-ms 1 --gap-ms 2 \
       [--duration SEC] [--core N] [--stop-file FILE]
 
-Writes `wall_time,elapsed_ms,gap_ms` rows for gaps only, and prints a JSON
-summary on stdout. Standard library only; run with python3 -I.
+Writes `gap_start_ns,gap_end_ns,gap_ms` rows for gaps only (design §2.0: no
+elapsed or wall time; epoch is a log line only), and prints a JSON summary on
+stdout. Standard library only; run with python3 -I.
 """
 import argparse
 import csv
@@ -25,7 +26,6 @@ import os
 import signal
 import sys
 import time
-from datetime import datetime, timezone
 
 _STOP = False
 
@@ -69,7 +69,7 @@ def main(argv=None):
 
     interval_ns = int(args.interval_ms * 1_000_000)
     threshold_ns = args.gap_ms * 1_000_000
-    start = time.perf_counter_ns()
+    start = time.monotonic_ns()
     previous = start
     target = start
     samples = 0
@@ -80,20 +80,21 @@ def main(argv=None):
 
     with open(args.out, "w", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["wall_time", "elapsed_ms", "gap_ms"])
+        writer.writerow(["gap_start_ns", "gap_end_ns", "gap_ms"])
         while not _STOP:
             target += interval_ns
-            now = time.perf_counter_ns()
+            now = time.monotonic_ns()
             if now < target:
                 time.sleep((target - now) / 1_000_000_000)
-            now = time.perf_counter_ns()
+            now = time.monotonic_ns()
             elapsed = now - start
             if args.duration > 0 and elapsed >= args.duration * 1_000_000_000:
                 break
             if args.stop_file and os.path.exists(args.stop_file):
                 break
-            gap = now - previous
+            gap_start = previous
             previous = now
+            gap = now - gap_start
             samples += 1
             gap_ms = gap / 1_000_000
             min_gap_ms = min(min_gap_ms, gap_ms)
@@ -101,11 +102,8 @@ def main(argv=None):
             if gap > threshold_ns:
                 gaps += 1
                 max_gap_ms = max(max_gap_ms, gap_ms)
-                writer.writerow([
-                    datetime.now(timezone.utc).isoformat(timespec="microseconds"),
-                    f"{elapsed / 1_000_000:.3f}",
-                    f"{gap_ms:.6f}",
-                ])
+                writer.writerow([str(gap_start), str(now),
+                                 f"{gap_ms:.6f}"])
                 fh.flush()
 
     mean_gap_ms = total_gap_ms / samples if samples else 0.0
@@ -126,7 +124,7 @@ def main(argv=None):
         "max_gap_ms": max_gap_ms,
         "self_check_ok": self_check_ok,
         "core": args.core,
-        "duration_ms": (time.perf_counter_ns() - start) / 1_000_000,
+        "duration_ms": (time.monotonic_ns() - start) / 1_000_000,
         "out": args.out,
     }))
     return 0

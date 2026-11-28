@@ -21,8 +21,10 @@ import io
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -1136,6 +1138,54 @@ def test_tick_is_missed_when_previous_reads_overrun_the_grid():
     assert sampler.tick_missed(None, 100) is False
     assert sampler.tick_missed(99, 100) is False
     assert sampler.tick_missed(101, 100) is True
+
+
+def test_sampler_polls_only_info_persistence_and_memory():
+    # Fable m2probe ruling §3: never plain INFO or INFO everything (FerroKV's
+    # default INFO walks the keyspace).  A fake server logs every command.
+    log = []
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    ready = threading.Event()
+
+    def serve():
+        connection, _ = server.accept()
+        reader = connection.makefile("rb")
+        try:
+            ready.set()
+            while True:
+                header = reader.readline()
+                if not header:
+                    break
+                assert header[:1] == b"*", header
+                args = []
+                for _ in range(int(header[1:])):
+                    length = int(reader.readline()[1:])
+                    args.append(reader.read(length).decode())
+                    reader.read(2)
+                log.append(args)
+                body = b"# Persistence\r\nrdb_bgsave_in_progress:0\r\n"
+                connection.sendall(b"$%d\r\n%s\r\n" % (len(body), body))
+        finally:
+            reader.close()
+            connection.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        ready.wait(5)
+        client = sampler.Client(f"127.0.0.1:{port}")
+        fields, rtt = sampler.info_sample(client)
+        client.close()
+    finally:
+        server.close()
+        thread.join(timeout=5)
+    assert log == [["INFO", "persistence"], ["INFO", "memory"]], log
+    assert fields["rdb_bgsave_in_progress"] == "0"
+    assert rtt >= 0.0
 
 
 def test_skew_bound_limit_uses_floor_and_percent_of_s():

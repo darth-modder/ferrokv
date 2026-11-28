@@ -59,7 +59,6 @@ KTHREAD_FLAG = 0x00200000
 ZOMBIE_STATES = ("Z", "X", "x")
 
 COMMON_REQUIRED = [
-    "latest_fork_usec",
     "rdb_bgsave_in_progress",
     "rdb_last_bgsave_status",
     "used_memory",
@@ -323,10 +322,21 @@ def parse_info(reply):
     return out
 
 
+def info_sample(client):
+    """One INFO sample: `INFO persistence` then `INFO memory`, never plain.
+
+    FerroKV's default INFO walks the whole keyspace (`info_keyspace` is O(N)),
+    so a default or `everything` poll perturbs the executor it is measuring
+    (Fable m2probe ruling §3, 2026-11-27).  Returns `(fields, rtt_ms)`.
+    """
+    started = time.monotonic_ns()
+    out = parse_info(client.cmd("INFO", "persistence"))
+    out.update(parse_info(client.cmd("INFO", "memory")))
+    return out, (time.monotonic_ns() - started) / 1_000_000
+
+
 def info_fields(client):
-    out = parse_info(client.cmd("INFO"))
-    out.update(parse_info(client.cmd("INFO", "commandstats")))
-    return out
+    return info_sample(client)[0]
 
 
 def read_int(path, key, scale=1):
@@ -923,6 +933,7 @@ def void_share(start, end, roots, rig_pid=None, threshold_fraction=None,
         next_index = min(index + 1, end_index)
         gap_s = (samples[next_index]["time_ns"]
                  - samples[index]["time_ns"]) / 1e9
+        row["gap_s"] = gap_s
         unseen_bound_jiffies += (_ceil_gap_jiffies(gap_s)
                                  * max(1, row.get("num_threads", 1)))
     for row in head_set.values():
@@ -1253,9 +1264,10 @@ def run_sampler(args):
     if missing:
         sys.exit(f"missing required INFO counters for {args.engine}: "
                  + ", ".join(missing))
-    pid_error = validate_pid(fields_map, args.pid)
-    if pid_error:
-        sys.exit(pid_error)
+    # `INFO server` is not polled: the two-section sample above must stay the
+    # whole INFO traffic (m2probe ruling §3).  Verify the pid through /proc.
+    if proc_stat_full(args.pid) is None:
+        sys.exit(f"--pid {args.pid} is not a live process")
     discovered = sorted(key for key in fields_map if key.startswith(PREFIXES))
     fields = sorted(set(required) | set(spec_fields) | set(discovered))
 
@@ -1276,6 +1288,7 @@ def run_sampler(args):
     peak = 0
     samples_with_error = 0
     spans = []
+    info_rtts = []
     ticks = []
     window_spans = []
     pair_series = []
@@ -1300,7 +1313,7 @@ def run_sampler(args):
         writer = csv.writer(fh)
         writer.writerow(
             ["wall_time", "elapsed_ms", "tick_monotonic_ns", "tick_span_ms",
-             "tick_skewed", "tick_missed"]
+             "tick_skewed", "tick_missed", "info_rtt_ms"]
             + fields
             + [
                 "engine_pid",
@@ -1341,7 +1354,7 @@ def run_sampler(args):
                 missed_row = [
                     datetime.now(timezone.utc).isoformat(
                         timespec="microseconds"),
-                    f"{elapsed_grid_ms:.3f}", "", "", "0", "1",
+                    f"{elapsed_grid_ms:.3f}", "", "", "0", "1", "",
                 ]
                 missed_row.extend("" for _ in fields)
                 missed_row.extend([str(args.pid), "", "", "", "", "", "",
@@ -1352,8 +1365,9 @@ def run_sampler(args):
 
             error = ""
             values = {}
+            info_rtt_ms = 0.0
             try:
-                values = info_fields(client)
+                values, info_rtt_ms = info_sample(client)
             except (OSError, RuntimeError) as exc:
                 error = f"info: {exc}"
                 client.close()
@@ -1361,6 +1375,7 @@ def run_sampler(args):
                     client = Client(args.address)
                 except OSError:
                     pass
+            info_rtts.append(info_rtt_ms)
 
             memory = pair_sample(args.pid, spin_ms=warmup_spin_ms)
             previous_read_end = time.monotonic_ns()
@@ -1397,6 +1412,7 @@ def run_sampler(args):
                 f"{span_ms:.3f}",
                 "1" if skewed else "0",
                 "0",
+                f"{info_rtt_ms:.6f}",
             ]
             for name in fields:
                 row.append(values.get(name, ""))
@@ -1478,6 +1494,9 @@ def run_sampler(args):
         "tick_span_ms_p50": span_stats["p50"],
         "tick_span_ms_p99": span_stats["p99"],
         "tick_span_ms_max": span_stats["max"],
+        "info_rtt_ms_p50": tick_span_stats(info_rtts)["p50"],
+        "info_rtt_ms_p99": tick_span_stats(info_rtts)["p99"],
+        "info_rtt_ms_max": tick_span_stats(info_rtts)["max"],
         "out": args.out,
     }))
     return 0

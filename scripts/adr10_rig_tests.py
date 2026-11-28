@@ -12,7 +12,9 @@ both `ADR10_GATE_SPEC` (the pinned v8.4 spec) and `ADR10_FIELD_TABLE` set; they
 write only under `ADR10_TEST_SCRATCH` (or the r3 scratch tree), never /tmp.
 """
 import ast
+import contextlib
 import copy
+import csv
 import importlib.util
 import io
 import json
@@ -47,6 +49,7 @@ cellstate = load("adr10_cellstate")
 sampler = load("adr10_sampler")
 proc = load("adr10_proc")
 evaluation = load("adr10_eval")
+adapters = load("adr10_adapters")
 
 
 def gate_spec_path():
@@ -5862,6 +5865,232 @@ def test_r4_phase_names_agree_between_spec_and_phases_for():
                        "set": [{} for _ in range(4)]}}
     names = records.PHASES_FOR("R4", "gate", "none", 0, "hash", sv)
     assert set(names) == set(spec.R4_PHASE_NAMES)
+
+
+# ---------------------------------------------------------------------------
+# r7: A_file adapters (memory windows, Valkey +10, G4, control, bracket)
+# ---------------------------------------------------------------------------
+R7_BASE = 5_000_000_000
+R7_ORIGIN = R7_BASE - 600_000_000
+R7_INTERVAL = 100_000_000
+R7_WINDOW_END = R7_BASE + 800_000_000
+
+
+def _r7_pd():
+    return {-6: 0, -5: 10, -4: 20, -3: 30, -2: 40, -1: 50, 0: 100,
+            1: 200, 2: 300, 4: 500, 5: 400, 6: 600, 7: 700, 8: 800,
+            9: 900}
+
+
+def _r7_span():
+    return {0: 1.0, 1: 2.0, 2: 3.0, 4: 60.0, 5: 4.0, 6: 5.0, 7: 6.0,
+            8: 7.0, 9: 8.0}
+
+
+def _r7_row(k, in_progress="0"):
+    missed = k == 3
+    tick = R7_BASE + k * R7_INTERVAL
+    span = _r7_span().get(k, 1.0)
+    rss = 1000 + k * 100
+    pd = _r7_pd().get(k, 0)
+    children = "4242" if k in (0, 1, 2, 4) else ""
+    return {
+        "wall_time": "", "elapsed_ms": f"{(tick - R7_ORIGIN) / 1e6:.3f}",
+        "tick_monotonic_ns": "" if missed else str(tick),
+        "tick_span_ms": "" if missed else f"{span:.3f}",
+        "tick_skewed": "0" if missed else ("1" if k == 4 else "0"),
+        "tick_missed": "1" if missed else "0",
+        "info_rtt_ms": "0.500000",
+        "rdb_bgsave_in_progress": in_progress,
+        "engine_pid": "41230",
+        "engine_rss_bytes": "" if missed else str(rss),
+        "fork_child_pids": "" if missed else children,
+        "fork_child_rss_bytes": "",
+        "fork_child_private_dirty_bytes":
+            "" if missed or not children else str(pd),
+        "fork_child_private_clean_bytes": "",
+        "pair_bytes": "" if missed else str(rss + pd),
+        "pair_peak_bytes": "",
+        "mem_available_bytes": "",
+        "sample_error": "missed" if missed else "",
+    }
+
+
+def _r7_memory_rows():
+    return [_r7_row(k) for k in range(-6, 10)]
+
+
+def _r7_memory_expected():
+    return {
+        "window": {"start_ns": R7_BASE, "end_ns": R7_WINDOW_END},
+        "ticks": 8, "skewed": 1, "missed": 1,
+        "skewed_or_missed_pct": 25.0,
+        "span_p50_ms": 4.0, "span_p99_ms": 60.0, "span_max_ms": 60.0,
+        "skew_error_bound_bytes": 120.0,
+        "rss_baseline_bytes": 900, "rss_peak_bytes": 1700,
+        "pair_peak_bytes": 2400,
+        "nosave_first_rss_bytes": 500, "nosave_last_rss_bytes": 900,
+        "nosave_drift_bytes": 400,
+        "pd_decrease_ticks": 1, "children_seen": 4,
+    }
+
+
+def _r7_memory_record(engine="ferrokv-default"):
+    return {
+        "id": {"engine": engine},
+        "memory": {"grid_ms": 100.0,
+                   "phases": {"A": copy.deepcopy(_r7_memory_expected())}},
+        "phases": [{"name": "A", "loadgen": {},
+                    "bgsave": {"send_ns": R7_BASE},
+                    "drain_end_ns": R7_WINDOW_END,
+                    "nosave_duration_ns": 500_000_000}],
+    }
+
+
+def test_r7_memory_window_slicing_on_a_fixture():
+    rec = _r7_memory_record()
+    got = adapters.memory_windows(rec, _r7_memory_rows())
+    assert got["A"] == _r7_memory_expected(), got
+    assert adapters.rederive_memory(rec, _r7_memory_rows()) == []
+
+
+def test_r7_memory_rederive_catches_a_one_unit_tamper():
+    rec = _r7_memory_record()
+    rec["memory"]["phases"]["A"]["ticks"] += 1
+    problems = adapters.rederive_memory(rec, _r7_memory_rows())
+    assert any("ticks" in item for item in problems), problems
+
+
+def test_r7_control_gap_inside_the_window_is_found():
+    rows = [
+        {"gap_start_ns": "500000000", "gap_end_ns": "600000000"},
+        {"gap_start_ns": "1200000000", "gap_end_ns": "1203000000"},
+        {"gap_start_ns": "1990000000", "gap_end_ns": "2100000000"},
+        {"gap_start_ns": "1700000000000000000",
+         "gap_end_ns": "1700000000002000000"},
+    ]
+    rec = {"void": {"rep_window": {"start_ns": 1_000_000_000,
+                                   "end_ns": 2_000_000_000},
+                    "control": {"gaps_in_rep_window": [
+                        {"start_ns": 1_200_000_000,
+                         "end_ns": 1_203_000_000, "gap_ms": 3.0},
+                        {"start_ns": 1_990_000_000,
+                         "end_ns": 2_100_000_000, "gap_ms": 110.0}],
+                        "max_gap_ms": 110.0}}}
+    got = adapters.control_gaps(rec, rows)
+    assert [gap["start_ns"] for gap in got["gaps_in_rep_window"]] == [
+        1_200_000_000, 1_990_000_000]
+    assert got["max_gap_ms"] == 110.0
+    assert got["gaps_in_rep_window"][0]["gap_ms"] == 3.0
+    assert adapters.rederive_control(rec, rows) == []
+    rec["void"]["control"]["gaps_in_rep_window"][0]["start_ns"] = 1_200_000_001
+    assert adapters.rederive_control(rec, rows)
+
+
+def test_r7_control_gap_script_writes_monotonic_columns():
+    directory = scratch_dir("r7-control")
+    out = directory / "gaps.csv"
+    result = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / "adr10_control_gap.py"),
+         "--out", str(out), "--interval-ms", "1", "--gap-ms", "2",
+         "--duration", "0.05"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    assert result.returncode == 0, result.stdout.decode()
+    header = out.read_text().splitlines()[0]
+    assert header == "gap_start_ns,gap_end_ns,gap_ms", header
+
+
+def test_r7_g4_baseline_and_drift_match_and_tamper():
+    rec = _r7_memory_record()
+    got = adapters.g4_baseline_drift(rec, _r7_memory_rows())
+    assert got == {"rss_baseline_bytes": 900, "rss_peak_bytes": 1700,
+                   "nosave_first_rss_bytes": 500,
+                   "nosave_last_rss_bytes": 900,
+                   "nosave_drift_bytes": 400}, got
+    assert adapters.rederive_g4(rec, _r7_memory_rows()) == []
+    rec["memory"]["phases"]["A"]["nosave_drift_bytes"] = 401
+    problems = adapters.rederive_g4(rec, _r7_memory_rows())
+    assert any("nosave_drift_bytes" in item for item in problems), problems
+
+
+def test_r7_valkey_window_adds_ten_ticks_and_catches_tamper():
+    first0 = R7_BASE + 500_000_000
+    end = first0 + 10 * R7_INTERVAL
+    rows = [_r7_row(k, "1" if R7_BASE + k * R7_INTERVAL < first0 else "0")
+            for k in range(-2, 13)]
+    phase = {"name": "A", "bgsave": {"send_ns": R7_BASE},
+             "drain_end_ns": end}
+    rec = {"id": {"engine": "valkey"}, "memory": {"grid_ms": 100.0,
+           "phases": {"A": {"window": {"start_ns": R7_BASE,
+                                       "end_ns": end}}}},
+           "phases": [phase]}
+    assert adapters.valkey_windows(rec, rows, 10)["A"][
+        "drain_end_ns"] == end
+    assert adapters.rederive_valkey(rec, rows, 10) == []
+    phase["drain_end_ns"] = end - 1
+    problems = adapters.rederive_valkey(rec, rows, 10)
+    assert any("drain_end_ns" in item for item in problems), problems
+
+
+def _r7_bracket_report():
+    return {
+        "start_time_ns": 2_000, "end_time_ns": 9_000, "outcome": "pass",
+        "other_pct_of_core": 0.84, "unseen_bound_pct_of_core": 0.0,
+        "inconclusive": False,
+        "uncovered_identities": [
+            {"pid": 10, "starttime": 100, "ppid": 1, "num_threads": 2,
+             "gap_s": 0.25}],
+        "head_set": [
+            {"pid": 11, "starttime": 101, "ppid": 1, "num_threads": 1,
+             "head_gap_s": 0.5}],
+        "kthread_pct_of_core": 0.3, "irq_pct_of_core": 0.02,
+        "softirq_pct_of_core": 0.05, "steal_pct_of_core": 0.0,
+    }
+
+
+def test_r7_bracket_wrapper_maps_the_sampler_report():
+    report = _r7_bracket_report()
+    mapped = adapters.bracket_result(report)
+    assert mapped["start_ns"] == 2_000 and mapped["end_ns"] == 9_000
+    assert mapped["U"][0]["gap_s"] == 0.25
+    assert mapped["H"][0]["gap_s"] == 0.5
+    rec = {"void": {"bracket": dict(mapped)}}
+    assert adapters.rederive_bracket(rec, report) == []
+    rec["void"]["bracket"]["other_pct_of_core"] = 0.85
+    problems = adapters.rederive_bracket(rec, report)
+    assert any("other_pct_of_core" in item for item in problems), problems
+
+
+def test_r7_bracket_argv_and_stdout_parse():
+    argv = adapters.bracket_argv("/s/adr10_sampler.py", [11, 12], 10,
+                                 "/run/ready", "/run/stop", "/s/spec.md",
+                                 "a" * 64)
+    assert argv.count("--root") == 2
+    assert "--ready-file" in argv and "--stop-file" in argv
+    report = _r7_bracket_report()
+    text = "READY\n" + json.dumps(report, indent=2) + "\n"
+    assert adapters.parse_bracket_stdout(text) == report
+
+
+def test_r7_rederive_cli_matches_and_refuses_a_tamper():
+    directory = scratch_dir("r7-rederive")
+    rec = _r7_memory_record()
+    rows = _r7_memory_rows()
+    record_path = directory / "rec.json"
+    csv_path = directory / "mem.csv"
+    record_path.write_text(json.dumps(rec))
+    with open(csv_path, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    argv = ["--adapter", "memory", "--record", str(record_path),
+            "--csv", str(csv_path), "--rederive"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 0
+    rec["memory"]["phases"]["A"]["span_max_ms"] = 61.0
+    record_path.write_text(json.dumps(rec))
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 1
 
 
 def main():
