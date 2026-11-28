@@ -744,6 +744,12 @@ pub struct Db {
     /// test resets this and asserts INFO performs no per-key TTL lookups.
     #[cfg(any(test, feature = "test-hooks"))]
     expire_lookups: u64,
+    /// Test hook: per-key lookups and scan steps on this DB so far. The
+    /// `info_sections_touch_no_keys` regression test resets this and asserts no
+    /// INFO section touches the keyspace, so a section added later that starts
+    /// walking keys is caught even if it does not call [`Db::expire`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    key_visits: u64,
     /// Keys whose hash tracks field expiry (port of valkey-9.1.2
     /// `serverDb.keys_with_volatile_items`): a dense vec of key bytes (no
     /// hash-table slack, no per-key heap for short keys). Each tracked hash
@@ -847,6 +853,8 @@ impl Db {
             avg_ttl: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             expire_lookups: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            key_visits: 0,
             volatile_keys: volatile_index::VolatileKeys::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             volatile_early_returns: 0,
@@ -920,6 +928,8 @@ impl Db {
     /// clone). Only called from `note_large`'s remove branch, which established
     /// that `key` is a hashtable hash/set.
     fn marked_collection_at(&mut self, key: &[u8]) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         let Some(entry) = self.keys.get(key) else {
             return false;
         };
@@ -1059,6 +1069,21 @@ impl Db {
     pub fn expire_lookups(&self) -> u64 {
         self.expire_lookups
     }
+    /// Test hook: clear [`Db::key_visits`] before an INFO section is issued.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reset_key_visits(&mut self) {
+        self.key_visits = 0;
+    }
+    /// Test hook: see [`Db::reset_key_visits`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn key_visits(&self) -> u64 {
+        self.key_visits
+    }
+    /// Count one per-key lookup or one key visited by a scan step.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn note_key_visit(&mut self) {
+        self.key_visits += 1;
+    }
     // port of valkey-9.1.2 db.c:dbTrackKeyWithVolatileItems
     /// Records that `key` holds a value with volatile (expiring sub-)items.
     pub fn track_key_with_volatile_items(&mut self, key: &[u8]) {
@@ -1073,6 +1098,8 @@ impl Db {
     /// A detached shell (its value moved out by `take_object`, not yet
     /// removed) reads as absent; callers untrack while live instead.
     fn volatile_table(&mut self, key: &[u8]) -> Option<*mut encodings::hashtable::Hashtable> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         let e = self.keys.get(key)?;
         if e.is_string() {
             return None;
@@ -1642,6 +1669,8 @@ impl Db {
         touch: bool,
         is_due: impl FnOnce(i64) -> bool,
     ) -> Lookup {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         let Some(entry) = self.keys.get(key) else {
             return Lookup::Missing;
         };
@@ -1672,6 +1701,8 @@ impl Db {
     /// The string value of `key`. A value object has no string bytes: it reads as absent
     /// here, so use [`Db::key_type`] or [`Db::contains`] to test for existence.
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         self.keys
             .get(key)
             .filter(|e| e.is_string())
@@ -1679,11 +1710,15 @@ impl Db {
     }
     /// Whether `key` exists, whatever its type.
     pub fn contains(&mut self, key: &[u8]) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         self.keys.get(key).is_some()
     }
     /// The string value of `key`: `Ok(None)` for a missing key, and a [`WrongType`] error
     /// (not a panic) for a value object, which has no string bytes.
     pub fn get_string(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, WrongType> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         match self.keys.get(key) {
             None => Ok(None),
             Some(entry) if entry.is_string() => Ok(Some(entry.value())),
@@ -1692,6 +1727,8 @@ impl Db {
     }
     /// Read a value and refresh its LRU word (`lookupKey()` without `LOOKUP_NOTOUCH`).
     pub fn get_touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         let entry = self.keys.get(key)?;
         if !no_touch() {
             entry.set_lru(lru_clock(), self.lru_needs_cas());
@@ -1701,15 +1738,21 @@ impl Db {
     /// Test-only: refresh the LRU word of a string key, as a read does.
     #[cfg(all(test, feature = "snapshot-thread"))]
     pub(crate) fn get_touch_if_string(&mut self, key: &[u8]) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         if self.keys.get(key).is_some_and(EntryPtr::is_string) {
             self.get_touch(key);
         }
     }
     /// The LRU word of a key (`robj->lru`).
     pub fn lru(&mut self, key: &[u8]) -> Option<u32> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         self.keys.get(key).map(EntryPtr::lru)
     }
     pub fn get_ref(&mut self, key: &[u8]) -> Option<&[u8]> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         let entry = self.keys.get(key)?;
         // SAFETY: `entry` points into `self.keys`, which is uniquely borrowed for this call;
         // nothing frees entries before the returned slice is done with.
@@ -1719,16 +1762,21 @@ impl Db {
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.expire_lookups += 1;
+            self.note_key_visit();
         }
         self.keys.get(key).and_then(EntryPtr::expire)
     }
     pub fn encoding(&mut self, key: &[u8]) -> Option<Encoding> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         self.keys.get(key).map(EntryPtr::encoding)
     }
     /// Request size of the key's object allocation (robj, optional expire slot, embedded key and
     /// embedded value) and the byte length of its value. The allocator size class and the
     /// separate SDS allocation of a raw value are the caller's concern.
     pub fn object_layout(&mut self, key: &[u8]) -> Option<ObjectLayout> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         self.keys.get(key).map(|e| ObjectLayout {
             encoding: e.encoding(),
             object_size: e.size(),
@@ -2095,6 +2143,8 @@ impl Db {
     }
     /// SDS allocation state of a raw string that was grown after creation.
     pub fn sds_state(&mut self, key: &[u8]) -> Option<SdsState> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         self.keys.get(key).and_then(EntryPtr::sds_state)
     }
     /// Replace or add a string value the way `db.c:dbSetValue`/`dbAdd` followed by `setExpire`
@@ -2287,6 +2337,8 @@ impl Db {
     }
     /// The object type of a key (strings are `ObjType::String`).
     pub fn key_type(&mut self, key: &[u8]) -> Option<ObjType> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.note_key_visit();
         self.keys.get(key).map(EntryPtr::obj_type)
     }
 
@@ -3784,6 +3836,8 @@ impl Db {
     pub(crate) fn scan<F: FnMut(EntryPtr)>(&mut self, cursor: usize, mut f: F) -> usize {
         let (next, entries) = self.keys.scan_collect(cursor);
         for e in entries {
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.note_key_visit();
             f(e);
         }
         next
@@ -3808,6 +3862,8 @@ impl Db {
             .map(|entry| (entry.key().to_vec(), entry.expire().unwrap_or_default()))
             .collect::<Vec<_>>();
         for (key, deadline) in items {
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.note_key_visit();
             f(self, &key, deadline);
         }
         next

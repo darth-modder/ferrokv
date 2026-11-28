@@ -13,6 +13,27 @@ const GIT_DIRTY: &str = env!("FERROKV_GIT_DIRTY");
 const BUILD_ID: &str = env!("FERROKV_BUILD_ID");
 const RUSTC_VERSION: &str = env!("FERROKV_RUSTC_VERSION");
 const SECTION_JOIN: &str = "\r\n";
+/// Every section `INFO all`/`INFO everything` emits, in output order. `info()`
+/// iterates this table, and the `info_sections_touch_no_keys` regression test
+/// iterates the same table, so a section added here is covered automatically.
+pub(super) const ALL_SECTIONS: [&str; 16] = [
+    "server",
+    "tls",
+    "clients",
+    "memory",
+    "persistence",
+    "stats",
+    "replication",
+    "cpu",
+    "module_list",
+    "commandstats",
+    "errorstats",
+    "latencystats",
+    "cluster",
+    "cluster_info",
+    "scriptingengines",
+    "keyspace",
+];
 
 // port of valkey-9.1.2 server.c:bytesToHuman
 fn bytes_to_human(n: u64) -> String {
@@ -128,58 +149,32 @@ impl Server {
     // port of valkey-9.1.2 server.c:infoCommand
     // port of valkey-9.1.2 server.c:genValkeyInfoString
     pub(super) fn info(&mut self, replica: bool, a: &[Vec<u8>]) -> Vec<u8> {
-        let (names, all, everything) = Self::info_section_names(&a[1..]);
+        let (names, all, _everything) = Self::info_section_names(&a[1..]);
         let wants = |name: &str| all || names.iter().any(|n| n == name);
         let mut sections: Vec<String> = Vec::new();
-        if wants("server") {
-            sections.push(self.info_server());
-        }
-        if wants("tls") {
-            sections.push(
-                "# TLS\r\ntls_server_cert_serial:none\r\ntls_server_cert_expires_in_seconds:0\r\ntls_client_cert_serial:none\r\ntls_client_cert_expires_in_seconds:0\r\ntls_ca_cert_serial:none\r\ntls_ca_cert_expires_in_seconds:0\r\n".to_string(),
-            );
-        }
-        if wants("clients") {
-            sections.push(self.info_clients(replica));
-        }
-        if wants("memory") {
-            sections.push(self.info_memory());
-        }
-        if wants("persistence") {
-            sections.push(self.info_persistence());
-        }
-        if wants("stats") {
-            sections.push(self.info_stats());
-        }
-        if wants("replication") {
-            sections.push(self.info_replication());
-        }
-        if wants("cpu") {
-            sections.push("# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:0.000000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\nused_cpu_sys_main_thread:0.000000\r\nused_cpu_user_main_thread:0.000000\r\nused_active_time_main_thread:0.000000\r\n".to_string());
-        }
-        if wants("module_list") || wants("modules") {
-            sections.push("# Modules\r\nmodule:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]\r\n".to_string());
-        }
-        if wants("commandstats") {
-            sections.push(self.info_commandstats());
-        }
-        if wants("errorstats") {
-            sections.push(self.info_errorstats());
-        }
-        if wants("latencystats") {
-            sections.push("# Latencystats\r\n".to_string());
-        }
-        if wants("cluster") {
-            sections.push("# Cluster\r\ncluster_enabled:0\r\n".to_string());
-        }
-        if wants("cluster_info") {
-            sections.push("# Cluster Info\r\n".to_string());
-        }
-        if wants("scriptingengines") || everything {
-            sections.push("# Scripting Engines\r\nengines_count:1\r\nengines_total_used_memory:69632\r\nengines_total_memory_overhead:56\r\nengine_0:name=LUA,module=lua,abi_version=4,used_memory=69632,memory_overhead=56\r\n".to_string());
-        }
-        if wants("keyspace") {
-            sections.push(self.info_keyspace());
+        for name in ALL_SECTIONS {
+            if !(wants(name) || (name == "module_list" && wants("modules"))) {
+                continue;
+            }
+            sections.push(match name {
+                "server" => self.info_server(),
+                "tls" => "# TLS\r\ntls_server_cert_serial:none\r\ntls_server_cert_expires_in_seconds:0\r\ntls_client_cert_serial:none\r\ntls_client_cert_expires_in_seconds:0\r\ntls_ca_cert_serial:none\r\ntls_ca_cert_expires_in_seconds:0\r\n".to_string(),
+                "clients" => self.info_clients(replica),
+                "memory" => self.info_memory(),
+                "persistence" => self.info_persistence(),
+                "stats" => self.info_stats(),
+                "replication" => self.info_replication(),
+                "cpu" => "# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:0.000000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\nused_cpu_sys_main_thread:0.000000\r\nused_cpu_user_main_thread:0.000000\r\nused_active_time_main_thread:0.000000\r\n".to_string(),
+                "module_list" => "# Modules\r\nmodule:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]\r\n".to_string(),
+                "commandstats" => self.info_commandstats(),
+                "errorstats" => self.info_errorstats(),
+                "latencystats" => "# Latencystats\r\n".to_string(),
+                "cluster" => "# Cluster\r\ncluster_enabled:0\r\n".to_string(),
+                "cluster_info" => "# Cluster Info\r\n".to_string(),
+                "scriptingengines" => "# Scripting Engines\r\nengines_count:1\r\nengines_total_used_memory:69632\r\nengines_total_memory_overhead:56\r\nengine_0:name=LUA,module=lua,abi_version=4,used_memory=69632,memory_overhead=56\r\n".to_string(),
+                "keyspace" => self.info_keyspace(),
+                _ => continue,
+            });
         }
         bulk(sections.join(SECTION_JOIN).as_bytes())
     }
@@ -669,5 +664,68 @@ mod keyspace_info_tests {
         // A cycle that sees the empty expires index clears the running estimate.
         server.expire_cycle(true);
         assert_eq!(server.store.db(0).unwrap().avg_ttl(), 0);
+    }
+
+    fn reset_key_touch_counters(server: &mut Server) {
+        for index in 0..DB_COUNT {
+            let db = server.store.db(index as u32).unwrap();
+            db.reset_key_visits();
+            db.reset_expire_lookups();
+        }
+    }
+
+    fn key_touch_counters(server: &mut Server) -> (u64, u64) {
+        let mut key_visits = 0;
+        let mut expire_lookups = 0;
+        for index in 0..DB_COUNT {
+            let db = server.store.db(index as u32).unwrap();
+            key_visits += db.key_visits();
+            expire_lookups += db.expire_lookups();
+        }
+        (key_visits, expire_lookups)
+    }
+
+    fn assert_info_touches_no_keys(server: &mut Server, label: &str) {
+        let (key_visits, expire_lookups) = key_touch_counters(server);
+        assert_eq!(
+            (key_visits, expire_lookups),
+            (0, 0),
+            "INFO {label} touched keys: key_visits={key_visits}, expire_lookups={expire_lookups}"
+        );
+    }
+
+    // Structural, not timed: every INFO section must be O(1) in the key count.
+    // The section names come from the server's own `ALL_SECTIONS` table, which
+    // `info()` iterates for `all`/`everything`, so a section added later is
+    // covered automatically. The old keyspace section did one `Db::expire` per
+    // key (and a full scan); with 10,000 TTL keys both counters would be far
+    // from zero there.
+    #[test]
+    fn info_sections_touch_no_keys() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        let n = 10_000u32;
+        seed(&mut server, n, Some(60_000));
+        let info = |server: &mut Server, arg: Option<&str>| {
+            let mut parts = vec![b"INFO".to_vec()];
+            if let Some(arg) = arg {
+                parts.push(arg.as_bytes().to_vec());
+            }
+            let _ = server.info(false, &parts);
+        };
+
+        for &section in ALL_SECTIONS.iter() {
+            reset_key_touch_counters(&mut server);
+            info(&mut server, Some(section));
+            assert_info_touches_no_keys(&mut server, section);
+        }
+        for section in ["everything", "all"] {
+            reset_key_touch_counters(&mut server);
+            info(&mut server, Some(section));
+            assert_info_touches_no_keys(&mut server, section);
+        }
+        reset_key_touch_counters(&mut server);
+        info(&mut server, None);
+        assert_info_touches_no_keys(&mut server, "default");
     }
 }

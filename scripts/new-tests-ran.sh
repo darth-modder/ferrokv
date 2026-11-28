@@ -482,6 +482,8 @@ tests=(
   avg_ttl_blend_truncates_the_whole_sum_like_expire_c
   avg_ttl_blend_matches_expire_c_for_rising_falling_and_reset
   avg_ttl_fold_uses_one_batch_per_keys_visit
+  # INFO keyspace O(1) fix2: every INFO section is structurally key-free.
+  info_sections_touch_no_keys
   # ADR-0010 (c) 4b fix1b: Fable amendment counters.
   view_pump_calls_are_tick_only_and_wait_calls_separate
   snapshot_pump_calls_are_tick_only_and_wait_calls_separate
