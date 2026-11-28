@@ -17,6 +17,29 @@ mod thread_clone_tests;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) const MIRI_WAIT_SECS: u64 = 10_800;
 
+/// 4c fix round 2: the calling thread's CPU microseconds, for the FQ-14
+/// ceiling per-call test in the server crate (which forbids `unsafe`). Linux
+/// 64-bit only; `None` elsewhere.
+#[cfg(all(
+    any(test, feature = "test-hooks"),
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+pub fn test_thread_cpu_us() -> Option<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable timespec and CLOCK_THREAD_CPUTIME_ID is
+    // a valid Linux clock id.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    (rc == 0).then(|| {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000)
+    })
+}
+
 /// Test-only: a value that differs per call and per Miri seed, for unique
 /// scratch-file names. Many-seeds mode runs every seed in one host process, so
 /// pid, statics and even the clock can coincide (ci a3e3f4d: two seeds shared an

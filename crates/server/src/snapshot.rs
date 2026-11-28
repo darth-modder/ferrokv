@@ -2716,7 +2716,105 @@ mod clone_server_tests {
             "the new save attaches after the refusal"
         );
         tick_to_end(&mut server);
-        assert!(server.rdb_last_bgsave_ok, "the save still commits");
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 4c fix round 2 item 5 / FQ-14 ceiling path (release only). The budget is
+    /// driven into the CEILING regime (`k·T_last` above the ceiling and a
+    /// deficit above it, so `min(deficit, max(cap, min(ceiling, k·T_last)))`
+    /// equals the ceiling), and the per-call pump time is measured from the
+    /// `pump_total_ns` delta. Calls the host descheduled (`wall − thread CPU >
+    /// 100 µs`) are dropped; every kept call must be ≤ ceiling + one copy step
+    /// + 100 µs, and ≥ 90 % of kept calls must use ≥ 0.8 × the ceiling.
+    ///
+    /// Mutation that must FAIL: `A_ceiling_dropped` (drop `min(ceiling, ·)`):
+    /// the budget becomes 5263 µs at T_last = 100 ms, so every kept call blows
+    /// the bound.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "release timing gate (fixed ceiling # of calls)"
+    )]
+    #[test]
+    fn pump_call_ceiling_cpu_bracket_within_budget() {
+        // Thread CPU clock (FQ-14 filter); supplied by keyspace because this
+        // crate forbids `unsafe`.
+        let thread_cpu_us = || keyspace::test_thread_cpu_us().expect("Linux thread CPU clock");
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("ceiling-cpu-bracket");
+        server.snapshot_dir = dir.clone();
+        server.snapshot_slice_us = 20;
+        server.snapshot_min_duty_pct = 5;
+        server.snapshot_pump_cap_us = 500;
+        server.snapshot_pump_max_us = 500;
+        {
+            let db = server.store.db(0).expect("db0");
+            // Tiny entries so a 500 µs call actually copies many of them and
+            // CLONE_AHEAD cannot bind; large enough to outlast 220 calls.
+            large_hash(db, b"h", 3_000_000, 8, None);
+        }
+        start_attached(&mut server, &dir);
+        keyspace::reset_snapshot_metrics();
+        const CALLS: usize = 220;
+        const CEILING_US: u64 = 500;
+        let mut kept = 0usize;
+        let mut reaching = 0usize;
+        let mut violations = 0usize;
+        let mut budget_seen = 0u64;
+        for _ in 0..CALLS {
+            if server.snapshot.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            server.snapshot_t_last_work_us = 100_000;
+            let pump_before = keyspace::snapshot_metrics().pump_total_ns;
+            let w0 = Instant::now();
+            let c0 = thread_cpu_us();
+            server.snapshot_tick(false);
+            let wall_us = u64::try_from(w0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let cpu_us = thread_cpu_us().saturating_sub(c0);
+            let pump_us = keyspace::snapshot_metrics()
+                .pump_total_ns
+                .saturating_sub(pump_before)
+                / 1_000;
+            // FQ-14 filter: drop a call the host descheduled beyond the slack.
+            if wall_us.saturating_sub(cpu_us) > 100 {
+                continue;
+            }
+            budget_seen = budget_seen.max(server.snapshot_last_pump_budget_us);
+            assert_eq!(
+                server.snapshot_last_pump_budget_us, CEILING_US,
+                "the ceiling regime must grant exactly the ceiling"
+            );
+            kept += 1;
+            let step_us = keyspace::snapshot_metrics().copy_step_max_us;
+            if pump_us > CEILING_US + step_us + 100 {
+                violations += 1;
+            }
+            if pump_us * 10 >= CEILING_US * 8 {
+                reaching += 1;
+            }
+        }
+        assert!(
+            kept >= 180,
+            "only {kept} of {CALLS} calls were not descheduled (need >= 90 %)"
+        );
+        assert!(
+            budget_seen == CEILING_US,
+            "the test never drove the ceiling regime (budget {budget_seen})"
+        );
+        assert_eq!(
+            violations, 0,
+            "{violations} kept calls exceeded ceiling {CEILING_US} + copy_step_max + 100 µs"
+        );
+        assert!(
+            reaching * 10 >= kept * 9,
+            "only {reaching}/{kept} kept calls reached 0.8 x ceiling {CEILING_US} µs"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5244,6 +5342,11 @@ mod clone_server_tests {
     /// pure wall-clock duty assertion flaky under a loaded parallel test run.
     /// With a ≤ 10 ms tick the budget is what delivers the floor: budget ≥
     /// pct·tick (the 500 µs cap binds only above 10 ms).
+    ///
+    /// 4c-A O3: this test leaves `snapshot_t_last_work_us == 0`, so
+    /// `min(ceiling, k·T_last) == 0`, the ceiling term is inert, and the budget
+    /// is still `max(slice, min(deficit, cap))`. Its `budget ≤ cap` assertion
+    /// therefore remains valid under the ceiling formula.
     #[test]
     fn deficit_budget_reaches_min_duty_for_a_busy_executor() {
         let _serial = serial();
@@ -5637,11 +5740,11 @@ mod clone_server_tests {
     ///
     /// Robust under a loaded `-j 2` run: a tick whose pump is truncated by the
     /// writer's `CLONE_AHEAD` gate does not measure the budget, so it is
-    /// excluded from the ratio. Only ticks where the pump used at least half
-    /// its granted budget are counted; at least 3 such ticks must exist (the
-    /// fixed-slice RED still counts them and fails). The per-tick wall time is
-    /// measured with the tick, not as one window, so a descheduled tick cannot
-    /// dilute the others.
+    /// excluded from the ratio. Only ticks whose observed `traversal_ns` delta
+    /// (the pump + traversal time) reaches at least half the granted budget are
+    /// counted; at least 3 such ticks must exist (the fixed-slice RED still
+    /// counts them and fails). The per-tick wall time is measured with the tick,
+    /// not as one window, so a descheduled tick cannot dilute the others.
     ///
     /// Limit (reported, not asserted): a tick longer than `cap / pct` cannot
     /// reach `pct`. With the default 500 µs cap and 5 % that is 10 ms; raising
@@ -5705,8 +5808,9 @@ mod clone_server_tests {
             let after_ns = server.snapshot.as_ref().expect("run").traversal_ns;
             let pumped_ns = u128::from(after_ns.saturating_sub(before_ns));
             let budget_ns = u128::from(server.snapshot_last_pump_budget_us) * 1_000;
-            // Only a tick that used at least half its granted budget measures
-            // the budget: a writer-gated pump is cut short by `CLONE_AHEAD`.
+            // Only a tick whose observed traversal delta (pump + traversal)
+            // reached at least half the granted budget measures the budget: a
+            // writer-gated pump is cut short by `CLONE_AHEAD`.
             if pumped_ns * 2 >= budget_ns {
                 counted_ns += pumped_ns;
                 counted_wall_ns += tick_wall.as_nanos();

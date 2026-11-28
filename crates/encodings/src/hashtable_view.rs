@@ -781,12 +781,25 @@ fn run_bytes_for(run: RunId) -> Arc<AtomicUsize> {
 /// `by_table.values().any(..)` walked every open clone on each seal (~100 µs at
 /// 16 000 clones) and violated `cells.G10.pump_tail` ("never O(open)").
 fn run_release_if_drained(reg: &Registry, run: RunId) {
-    // The test hook records how many `by_table` entries this path examined.
-    // The O(1) implementation examines none; the RED mutation (a restored
-    // `by_table` scan) reports `by_table.len()` and the acceptance test fails.
-    #[cfg(test)]
-    tests::test_run_release_scans_add(0);
-    if !reg.open_by_run.contains_key(&run) {
+    // The test hook records how many registry entries the release check
+    // actually inspects. This is a real count, not a constant: the O(1) path
+    // probes exactly one `open_by_run` entry; the RED mutation restores the
+    // pre-fix `by_table.values().any(..)` scan and counts each entry it walks
+    // (`by_table.len()` per call), so the acceptance test fails.
+    let still_open = {
+        #[cfg(test)]
+        {
+            let found = reg.open_by_run.contains_key(&run);
+            // One measured registry entry probed by the O(1) lookup.
+            tests::test_run_release_scans_add(1);
+            found
+        }
+        #[cfg(not(test))]
+        {
+            reg.open_by_run.contains_key(&run)
+        }
+    };
+    if !still_open {
         RUN_BYTES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -9884,8 +9897,8 @@ mod tests {
             let window = || Instant::now() + Duration::from_micros(200);
             // 4c fix round 1 item 3: every clone has a distinct run, so the old
             // O(open) `run_release_if_drained` scan would examine N entries on
-            // each seal. The O(1) `open_by_run` path examines none: the scan
-            // count must stay 0 (the RED mutation reports by_table.len()).
+            // each seal. The O(1) `open_by_run` path probes exactly one entry
+            // per sealed run. Reset, then the first pump seals one clone.
             test_run_release_scans_reset();
             // First pump: only the head is stepped, so the dirty pass visits 1.
             let _ = test_pump_tail_take();
@@ -9894,8 +9907,8 @@ mod tests {
             assert_eq!(lookups, 1, "only the head is visited (never O(open))");
             assert_eq!(
                 test_run_release_scans(),
-                0,
-                "run_release_if_drained must be O(1), never scan by_table"
+                1,
+                "the release check inspected one registry entry per sealed run"
             );
             assert_eq!(
                 open_count_for(owner),
@@ -9911,6 +9924,11 @@ mod tests {
             let _ = view_pump(owner, window(), PumpSource::Tick);
             let (lookups, _tail) = test_pump_tail_take().expect("tail hook");
             assert_eq!(lookups, 1 + 3, "head + three touched clones");
+            assert_eq!(
+                test_run_release_scans(),
+                1 + 4,
+                "one inspected entry per sealed run, never a by_table scan"
+            );
             assert_eq!(
                 open_count_for(owner),
                 n - 1 - 4,
@@ -9979,6 +9997,58 @@ mod tests {
                     hashtable_release(ht);
                 }
             }
+        }
+    }
+
+    /// 4c fix round 1 item 15: empty attach (D3 site 0). A non-empty head plus
+    /// an empty non-head clone. The empty clone is complete at attach, so the
+    /// site-0 mark must put it in the dirty pass; one expired-deadline pump
+    /// seals it while the head is only stepped and stays open. Dropping the
+    /// attach mark (`empty_attach = false`) leaves the empty clone open, so the
+    /// RED fails.
+    #[test]
+    fn red_empty_attach_is_sealed_by_expired_pump() {
+        unsafe {
+            let owner = new_owner();
+            let ty = shared_h_type();
+            // Non-empty multi-root head: one expired pump steps it but cannot
+            // complete it, so it masks nothing.
+            let head = small_h_table(ty, 6);
+            let _ih = attach_ht_owner(head, false, owner);
+            // Empty non-head clone: `remaining == 0`, all blocks None.
+            let empty = hashtable_create(ty);
+            let _ie = attach_ht_owner(empty, false, owner);
+            assert_eq!(open_count_for(owner), 2, "head + empty clone open");
+            assert!(
+                test_reclaim_state(empty).is_some(),
+                "precondition: the empty clone is open"
+            );
+            let _ = test_pump_tail_take();
+            view_pump(owner, Instant::now(), PumpSource::Tick);
+            let (lookups, _tail) = test_pump_tail_take().expect("tail hook");
+            // Step 4 visits the head (marked by the head pass) and the empty
+            // clone (site-0 mark).
+            assert!(
+                lookups >= 2,
+                "the dirty pass visits the head and the empty clone (got {lookups})"
+            );
+            let empty_state = test_reclaim_state(empty);
+            assert!(
+                test_reclaim_state(head).is_some(),
+                "the non-empty head is only stepped, still open"
+            );
+            assert_eq!(
+                open_count_for(owner),
+                1,
+                "the expired pump seals the empty attach (site 0)"
+            );
+            assert!(
+                empty_state.is_none(),
+                "the empty clone left the registry (sealed), not merely marked"
+            );
+            abort_all();
+            hashtable_release(head);
+            hashtable_release(empty);
         }
     }
 

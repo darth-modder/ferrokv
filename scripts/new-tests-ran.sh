@@ -523,8 +523,10 @@ tests=(
   head_remainder_respects_clone_ahead
   reclaim_keeps_first_step_with_pinned
   red_retire_fold_marks_nonhead
+  red_empty_attach_is_sealed_by_expired_pump
   long_iteration_tick_reaches_floor
   pump_call_never_exceeds_ceiling_plus_step
+  pump_call_ceiling_cpu_bracket_within_budget
   short_iteration_budget_unchanged
   ceiling_budget_follows_k_t_last
   partial_step_max_is_64_kib
