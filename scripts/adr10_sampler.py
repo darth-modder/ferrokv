@@ -1109,12 +1109,20 @@ def run_void_bracket(args):
         sys.exit("--void-bracket needs at least one --root PID")
     if args.rig_pid is None:
         sys.exit("--rig-pid is required (4e-1 item 4: no getppid() default)")
+    if args.bracket_seconds is None and not args.stop_file:
+        sys.exit("--void-bracket needs --bracket-seconds or --stop-file")
     # The sampler itself is allowlisted, so its own CPU never reaches the
     # foreign share (the rig may also pass its PID).
     roots = list(dict.fromkeys(list(args.root) + [os.getpid()]))
     rig_pid = args.rig_pid
-    bracket_s = args.bracket_seconds if args.bracket_seconds is not None \
-        else config["min_bracket_s"]
+    # With an explicit duration, end there; otherwise the driver's stop file
+    # (or a signal) ends the bracket, and the YAML minimum only pads a short
+    # one.  Never self-terminate at the minimum: a rep longer than 2 s would
+    # otherwise get a truncated bracket.
+    deadline = None
+    if args.bracket_seconds is not None:
+        deadline = time.monotonic_ns() + int(
+            args.bracket_seconds * 1_000_000_000)
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGUSR1, _stop)
@@ -1133,18 +1141,22 @@ def run_void_bracket(args):
     series = []
     series_rows = []
     series_interval_ns = int(float(config["series_interval_ms"]) * 1_000_000)
-    deadline = time.monotonic_ns() + int(bracket_s * 1_000_000_000)
     min_deadline = record_start["time_ns"] + int(
         config["min_bracket_s"] * 1_000_000_000)
     next_series = record_start["time_ns"] + series_interval_ns
-    while time.monotonic_ns() < deadline:
+    while True:
         if _STOP or (args.stop_file and os.path.exists(args.stop_file)):
             break
         now = time.monotonic_ns()
-        wait_until = min(deadline, next_series)
+        if deadline is not None and now >= deadline:
+            break
+        wait_until = next_series if deadline is None else min(
+            deadline, next_series)
         if now < wait_until:
             time.sleep((wait_until - now) / 1_000_000_000)
-        if time.monotonic_ns() >= deadline:
+        if _STOP or (args.stop_file and os.path.exists(args.stop_file)):
+            break
+        if deadline is not None and time.monotonic_ns() >= deadline:
             break
         snap = snapshot_cpu()
         series.append(snap)
@@ -1312,7 +1324,8 @@ def run_sampler(args):
     with open(args.out, "w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(
-            ["wall_time", "elapsed_ms", "tick_monotonic_ns", "tick_span_ms",
+            ["wall_time", "elapsed_ms", "tick_monotonic_ns",
+             "grid_monotonic_ns", "tick_span_ms",
              "tick_skewed", "tick_missed", "info_rtt_ms"]
             + fields
             + [
@@ -1354,7 +1367,8 @@ def run_sampler(args):
                 missed_row = [
                     datetime.now(timezone.utc).isoformat(
                         timespec="microseconds"),
-                    f"{elapsed_grid_ms:.3f}", "", "", "0", "1", "",
+                    f"{elapsed_grid_ms:.3f}", "", str(grid_ns), "", "0", "1",
+                    "",
                 ]
                 missed_row.extend("" for _ in fields)
                 missed_row.extend([str(args.pid), "", "", "", "", "", "",
@@ -1409,6 +1423,7 @@ def run_sampler(args):
                 datetime.now(timezone.utc).isoformat(timespec="microseconds"),
                 f"{elapsed / 1_000_000:.3f}",
                 str(tick_ns),
+                str(grid_ns),
                 f"{span_ms:.3f}",
                 "1" if skewed else "0",
                 "0",

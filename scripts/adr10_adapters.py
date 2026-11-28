@@ -11,14 +11,20 @@ from the pinned evidence file, so the record's stored values are checkable:
   control  control CSV -> the gaps intersecting `void.rep_window`
   bracket  bracket result JSON -> the `void.bracket` rows
 
-`--rederive` compares the derivation with the record and exits 1 on the first
-mismatch; without it the adapter prints its derivation.  Standard library only.
+`--rederive` verifies the pinned evidence file's sha256 against the record's
+`*_sha256` first, then compares the derivation with the record and exits 1 on
+the first mismatch; without it the adapter prints its derivation.  A missing,
+truncated or sha-mismatched evidence file is an `AdapterError` (rc 2).
+Standard library only.
 """
 import argparse
 import csv
+import hashlib
 import json
 import math
+import os
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -78,36 +84,60 @@ def _need_int(row, key):
 
 
 def read_csv(path):
-    with open(path, newline="", encoding="utf-8") as fh:
-        reader = csv.DictReader(fh)
-        if reader.fieldnames is None:
-            raise AdapterError(f"{path}: empty CSV")
-        return list(reader)
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            if reader.fieldnames is None:
+                raise AdapterError(f"{path}: empty CSV")
+            return list(reader)
+    except OSError as exc:
+        raise AdapterError(f"{path}: cannot read evidence: {exc}")
 
 
-def _origin_ns(rows):
-    for row in rows:
-        if _text(row, "tick_monotonic_ns"):
-            return (int(_text(row, "tick_monotonic_ns"))
-                    - int(round(_need_float(row, "elapsed_ms") * 1e6)))
-    raise AdapterError("sampler CSV has no measured tick to anchor the grid")
+def sha256_file(path):
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise AdapterError(f"{path}: cannot hash evidence: {exc}")
+    return digest.hexdigest()
+
+
+def verify_evidence_sha(path, expected):
+    actual = sha256_file(path)
+    if actual != expected:
+        raise AdapterError(
+            f"{path}: evidence sha256 {actual} does not match the record's "
+            f"{expected}")
 
 
 def _timed_rows(rows):
     """(grid_ns, row, missed) for every row, sorted by grid time.
 
-    Measured rows carry `tick_monotonic_ns`; a missed row carries only the
-    grid's `elapsed_ms`, so its absolute time is reconstructed from the
-    CSV's own origin.
+    Measured rows carry `tick_monotonic_ns`, the point the sampler takes
+    immediately before the parent read.  A missed row carries only the grid's
+    own `grid_monotonic_ns` (`start + grid * interval` on CLOCK_MONOTONIC, the
+    same clock as `tick_ns`), so no `elapsed_ms` reconstruction is used.
     """
-    origin = _origin_ns(rows)
     timed = []
     for row in rows:
-        if _text(row, "tick_monotonic_ns"):
-            tick = int(_text(row, "tick_monotonic_ns"))
+        missed = _text(row, "tick_missed") == "1"
+        if missed:
+            grid = _text(row, "grid_monotonic_ns")
+            if grid is None or grid == "":
+                raise AdapterError(
+                    "missed row has no grid_monotonic_ns to anchor the grid")
+            text = grid
         else:
-            tick = origin + int(round(_need_float(row, "elapsed_ms") * 1e6))
-        timed.append((tick, row, _text(row, "tick_missed") == "1"))
+            text = _text(row, "tick_monotonic_ns")
+        try:
+            tick = int(text)
+        except (TypeError, ValueError):
+            raise AdapterError(
+                f"row has a non-integer grid instant: {text!r}")
+        timed.append((tick, row, missed))
     timed.sort(key=lambda item: item[0])
     return timed
 
@@ -165,7 +195,7 @@ def memory_windows(record, rows):
         phase = _phase_by_name(record, name)
         start = int(_need(phase, "bgsave", "send_ns"))
         end = int(_need(phase, "drain_end_ns"))
-        in_window = [item for item in timed if start <= item[0] < end]
+        in_window = [item for item in timed if start <= item[0] <= end]
         measured = [item for item in in_window if not item[2]]
         if not in_window:
             raise AdapterError(f"{name}: no sampler tick in the window")
@@ -179,7 +209,7 @@ def memory_windows(record, rows):
         previous_pd = None
         for tick, row, was_missed in measured_all:
             pd = _private_dirty(row)
-            if previous_pd is not None and start <= tick < end:
+            if previous_pd is not None and start <= tick <= end:
                 growth = max(0, pd - previous_pd)
                 bound = max(bound, _need_float(row, "tick_span_ms")
                             / grid_ms * growth)
@@ -250,23 +280,21 @@ def rederive_memory(record, rows):
 # Valkey pair window end: first in_progress=0 plus the extra ticks
 # ---------------------------------------------------------------------------
 def valkey_windows(record, rows, extra_ticks):
+    """The Valkey drain end from the save poller's `first0_ns`.
+
+    The frozen table derives `phases[*].drain_end_ns =
+    save.first0_ns + valkey_window_extra_ticks * grid` (the 10 ms save
+    poller), not from a sampler tick.  `rows` is the pinned memory CSV; its
+    sha is verified by the CLI, but the window itself comes from the record's
+    save phase exactly as the table does it.
+    """
     if _need(record, "id", "engine") != "valkey":
         raise AdapterError("the Valkey adapter needs a valkey record")
     grid_ms = _need_float(record["memory"], "grid_ms")
     interval_ns = int(round(grid_ms * 1e6))
-    timed = _timed_rows(rows)
     result = {}
     for phase in _need(record, "phases"):
-        start = int(_need(phase, "bgsave", "send_ns"))
-        first0 = None
-        for tick, row, missed in timed:
-            if missed or tick < start:
-                continue
-            if _text(row, "rdb_bgsave_in_progress") == "0":
-                first0 = tick
-                break
-        if first0 is None:
-            raise AdapterError(f"{phase.get('name')}: no in_progress=0 tick")
+        first0 = int(_need(phase, "save", "first0_ns"))
         result[phase["name"]] = {
             "drain_end_ns": first0 + int(extra_ticks) * interval_ns}
     return result
@@ -304,7 +332,7 @@ def g4_baseline_drift(record, rows):
     before = [item for item in measured if item[0] < start]
     if not before:
         raise AdapterError("G4: no tick before the phase-A send")
-    inside = [item for item in measured if start <= item[0] < end]
+    inside = [item for item in measured if start <= item[0] <= end]
     if not inside:
         raise AdapterError("G4: no tick in the phase-A window")
     nosave = [item for item in measured if start - duration <= item[0] < start]
@@ -367,28 +395,32 @@ def _identity(row):
     else:
         raise AdapterError("identity has no gap_s")
     return {
-        "pid": row["pid"],
-        "starttime": row["starttime"],
+        "pid": _need(row, "pid"),
+        "starttime": _need(row, "starttime"),
         "ppid": row["ppid"] if "ppid" in row else None,
-        "num_threads": row["num_threads"],
+        "num_threads": _need(row, "num_threads"),
         "gap_s": gap_s,
     }
 
 
 def bracket_result(report):
+    if not isinstance(report, dict):
+        raise AdapterError("bracket result is not a JSON object")
     return {
-        "start_ns": report["start_time_ns"],
-        "end_ns": report["end_time_ns"],
-        "outcome": report["outcome"],
-        "other_pct_of_core": report["other_pct_of_core"],
-        "unseen_bound_pct_of_core": report["unseen_bound_pct_of_core"],
-        "inconclusive": report["inconclusive"],
-        "U": [_identity(row) for row in report["uncovered_identities"]],
-        "H": [_identity(row) for row in report["head_set"]],
-        "kthread_pct_of_core": report["kthread_pct_of_core"],
-        "irq_pct_of_core": report["irq_pct_of_core"],
-        "softirq_pct_of_core": report["softirq_pct_of_core"],
-        "steal_pct_of_core": report["steal_pct_of_core"],
+        "start_ns": _need(report, "start_time_ns"),
+        "end_ns": _need(report, "end_time_ns"),
+        "outcome": _need(report, "outcome"),
+        "other_pct_of_core": _need(report, "other_pct_of_core"),
+        "unseen_bound_pct_of_core": _need(report,
+                                          "unseen_bound_pct_of_core"),
+        "inconclusive": _need(report, "inconclusive"),
+        "U": [_identity(row) for row in _need(report,
+                                              "uncovered_identities")],
+        "H": [_identity(row) for row in _need(report, "head_set")],
+        "kthread_pct_of_core": _need(report, "kthread_pct_of_core"),
+        "irq_pct_of_core": _need(report, "irq_pct_of_core"),
+        "softirq_pct_of_core": _need(report, "softirq_pct_of_core"),
+        "steal_pct_of_core": _need(report, "steal_pct_of_core"),
     }
 
 
@@ -402,11 +434,13 @@ def rederive_bracket(record, report):
 
 def bracket_argv(sampler_path, roots, rig_pid, ready_file, stop_file,
                  spec, spec_sha256, bracket_seconds=None,
-                 inconclusive_prior=0):
+                 inconclusive_prior=0, series_out=None):
     argv = [sys.executable, "-I", str(sampler_path), "--void-bracket",
             "--spec", str(spec), "--spec-sha256", spec_sha256,
             "--rig-pid", str(rig_pid), "--ready-file", str(ready_file),
             "--stop-file", str(stop_file)]
+    if series_out is not None:
+        argv.extend(["--series-out", str(series_out)])
     for root in roots:
         argv.extend(["--root", str(root)])
     if bracket_seconds is not None:
@@ -414,6 +448,102 @@ def bracket_argv(sampler_path, roots, rig_pid, ready_file, stop_file,
     if inconclusive_prior:
         argv.extend(["--inconclusive-prior", str(inconclusive_prior)])
     return argv
+
+
+class BracketRunError(AdapterError):
+    """The supervised bracket failed before producing a usable result."""
+
+
+class BracketRunner:
+    """Spawn and drain the void bracket through `adr10_proc.ProcSupervisor`.
+
+    The bracket runs on the sampler core (C8: `requested[bracket] ==
+    requested[sampler]`), so its affinity is checked by read-back after the
+    shim registers the process, and `--series-out` is always passed (the
+    per-PID series is `host_load_sample` evidence).
+    """
+
+    def __init__(self, supervisor, *, sampler_path, roots, rig_pid,
+                 ready_file, stop_file, spec, spec_sha256, series_out,
+                 affinity, bracket_seconds=None, inconclusive_prior=0,
+                 log_path=None):
+        self.supervisor = supervisor
+        self.sampler_path = sampler_path
+        self.roots = list(roots)
+        self.rig_pid = rig_pid
+        self.ready_file = Path(ready_file)
+        self.stop_file = Path(stop_file)
+        self.spec = spec
+        self.spec_sha256 = spec_sha256
+        self.series_out = Path(series_out)
+        self.affinity = set(affinity)
+        if not self.affinity:
+            raise AdapterError("the bracket affinity is empty")
+        self.bracket_seconds = bracket_seconds
+        self.inconclusive_prior = inconclusive_prior
+        self.log_path = Path(log_path) if log_path is not None else \
+            self.series_out.with_suffix(".log")
+        self.child = None
+        self.observed_affinity = None
+
+    def argv(self):
+        return bracket_argv(
+            self.sampler_path, self.roots, self.rig_pid, self.ready_file,
+            self.stop_file, self.spec, self.spec_sha256,
+            bracket_seconds=self.bracket_seconds,
+            inconclusive_prior=self.inconclusive_prior,
+            series_out=self.series_out)
+
+    def start(self, timeout=30.0):
+        self.child = self.supervisor.spawn(
+            "bracket", self.argv(), affinity=self.affinity,
+            log_path=self.log_path)
+        deadline = time.monotonic() + timeout
+        try:
+            while not self.ready_file.exists():
+                if not self.child.alive():
+                    raise BracketRunError(
+                        "the bracket exited before writing its ready file")
+                if time.monotonic() >= deadline:
+                    raise BracketRunError(
+                        "timed out waiting for the bracket ready file")
+                time.sleep(0.01)
+            try:
+                self.observed_affinity = set(
+                    os.sched_getaffinity(self.child.pid))
+            except OSError as exc:
+                raise BracketRunError(
+                    f"cannot read back the bracket affinity: {exc}")
+            if self.observed_affinity != self.affinity:
+                raise BracketRunError(
+                    f"bracket affinity {sorted(self.observed_affinity)} != "
+                    f"requested {sorted(self.affinity)}")
+        except BaseException:
+            self.child.kill()
+            raise
+        return self.child
+
+    def stop(self, timeout=None):
+        if self.child is None:
+            raise BracketRunError("the bracket was not started")
+        self.stop_file.write_text("stop\n")
+        return self.wait(timeout=timeout)
+
+    def wait(self, timeout=None):
+        if self.child is None:
+            raise BracketRunError("the bracket was not started")
+        try:
+            rc = self.child.wait(timeout=timeout)
+        except Exception as exc:  # subprocess.TimeoutExpired and OSError
+            raise BracketRunError(f"waiting for the bracket failed: {exc}")
+        if rc != 0:
+            raise BracketRunError(f"the bracket exited rc={rc}")
+        try:
+            text = self.log_path.read_text(errors="replace")
+        except OSError as exc:
+            raise AdapterError(f"{self.log_path}: cannot read bracket log: "
+                               f"{exc}")
+        return parse_bracket_stdout(text)
 
 
 def parse_bracket_stdout(text):
@@ -464,28 +594,52 @@ def _compare(prefix, got, want, problems):
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-def _load_spec(args):
+def _load_spec(args, record=None):
     if not args.spec or not args.spec_sha256:
         raise AdapterError("--spec and --spec-sha256 are required here")
+    if record is not None:
+        try:
+            pinned = _need(record, "prov", "spec_sha256")
+        except AdapterError:
+            pinned = None
+        if pinned is not None and pinned != args.spec_sha256:
+            raise AdapterError(
+                f"--spec-sha256 {args.spec_sha256} is not the record's "
+                f"prov.spec_sha256 {pinned}")
     try:
         return adr10_spec.load(args.spec, args.spec_sha256)
     except adr10_spec.SpecError as exc:
         raise AdapterError(str(exc))
 
 
+def _load_json(path, label):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except OSError as exc:
+        raise AdapterError(f"{label} {path}: cannot read evidence: {exc}")
+    except json.JSONDecodeError as exc:
+        raise AdapterError(f"{label} {path}: invalid JSON: {exc}")
+
+
 def run(args):
-    with open(args.record, encoding="utf-8") as fh:
-        record = json.load(fh)
+    record = _load_json(args.record, "record")
     if args.adapter == "bracket":
         if not args.json:
             raise AdapterError("--json is required for the bracket adapter")
-        with open(args.json, encoding="utf-8") as fh:
-            report = json.load(fh)
+        verify_evidence_sha(args.json, _need(record, "void", "bracket",
+                                             "sha256"))
+        report = _load_json(args.json, "bracket result")
         computed = bracket_result(report)
         problems = rederive_bracket(record, report) if args.rederive else []
     else:
         if not args.csv:
             raise AdapterError("--csv is required for this adapter")
+        if args.adapter == "control":
+            expected = _need(record, "void", "control", "sha256")
+        else:
+            expected = _need(record, "memory", "csv_sha256")
+        verify_evidence_sha(args.csv, expected)
         rows = read_csv(args.csv)
         if args.adapter == "memory":
             computed = memory_windows(record, rows)
@@ -497,7 +651,7 @@ def run(args):
             computed = control_gaps(record, rows)
             problems = rederive_control(record, rows) if args.rederive else []
         elif args.adapter == "valkey":
-            extra = int(_load_spec(args).raw(
+            extra = int(_load_spec(args, record).raw(
                 "common.reference.valkey_window_extra_ticks"))
             computed = valkey_windows(record, rows, extra)
             problems = (rederive_valkey(record, rows, extra)

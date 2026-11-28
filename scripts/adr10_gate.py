@@ -773,7 +773,14 @@ def parse_info(reply):
 
 
 def info_all(client):
-    return sampler.info_fields(client)
+    # info_fields is the sampler's two-section poll (persistence + memory);
+    # the legacy gate also needs the server/stats counters (process_id,
+    # latest_fork_usec) for G1 and for the reference PID.  Explicit sections,
+    # never plain INFO or `everything`.
+    out = sampler.info_fields(client)
+    out.update(parse_info(client.cmd("INFO", "server")))
+    out.update(parse_info(client.cmd("INFO", "stats")))
+    return out
 
 
 def now_unix_ms():
@@ -1129,22 +1136,23 @@ def run_idle_calibration(spec_path, rig_pid, runs=None, duration_s=None,
     return document
 
 
-def control_gaps_in_window(csv_path, start_epoch_ms, end_epoch_ms, gap_ms):
+def control_gaps_in_window(csv_path, start_ns, end_ns, gap_ms):
     if not Path(csv_path).exists():
         return []
     gaps = []
     with open(csv_path, newline="") as fh:
         for row in csv.DictReader(fh):
-            epoch = wall_to_epoch_ms(row.get("wall_time", ""))
-            if epoch is None:
+            try:
+                gap_start = int(row["gap_start_ns"])
+                gap_end = int(row["gap_end_ns"])
+                value = float(row["gap_ms"])
+            except (KeyError, ValueError):
                 continue
-            if start_epoch_ms <= epoch <= end_epoch_ms:
-                try:
-                    value = float(row["gap_ms"])
-                except (KeyError, ValueError):
-                    continue
-                if value > gap_ms:
-                    gaps.append({"epoch_ms": epoch, "gap_ms": value})
+            # The control CSV is CLOCK_MONOTONIC absolute; a gap intersects
+            # the rep window when its bounds overlap it (never wall time).
+            if gap_start < end_ns and gap_end > start_ns and value > gap_ms:
+                gaps.append({"start_ns": gap_start, "end_ns": gap_end,
+                             "gap_ms": value})
     return gaps
 
 
@@ -1447,7 +1455,7 @@ def measure_engine_rep(spec, args, config, engine_kind, binary, manifest,
             if "G4" in cells:
                 measurement["g4"] = g4_from_rows(rows, manifest)
             measurement["control_gaps"] = control_gaps_in_window(
-                control_csv, int(save_start * 1000), int(save_end * 1000),
+                control_csv, int(save_start * 1e9), int(save_end * 1e9),
                 spec.cell("G2")["void_gap_ms"])
             info = info2
         if "G10" in cells and engine_kind == "ferrovk":
@@ -2237,7 +2245,7 @@ def run_interval_selection(spec, args):
             wait_ready(port)
             client = Client(f"127.0.0.1:{port}")
             try:
-                pid = int(info_all(client).get("process_id", port))
+                pid = engine.pid
             finally:
                 client.close()
             csv_path = workdir / "sampler.csv"

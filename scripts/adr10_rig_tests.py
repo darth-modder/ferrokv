@@ -5871,9 +5871,9 @@ def test_r4_phase_names_agree_between_spec_and_phases_for():
 # r7: A_file adapters (memory windows, Valkey +10, G4, control, bracket)
 # ---------------------------------------------------------------------------
 R7_BASE = 5_000_000_000
-R7_ORIGIN = R7_BASE - 600_000_000
 R7_INTERVAL = 100_000_000
 R7_WINDOW_END = R7_BASE + 800_000_000
+R7_POLL_DELAY_NS = 2_500_000
 
 
 def _r7_pd():
@@ -5887,16 +5887,19 @@ def _r7_span():
             8: 7.0, 9: 8.0}
 
 
-def _r7_row(k, in_progress="0"):
-    missed = k == 3
-    tick = R7_BASE + k * R7_INTERVAL
+def _r7_row(k, in_progress="0", delay_ns=0, missed=None):
+    if missed is None:
+        missed = k == 3
+    grid = R7_BASE + k * R7_INTERVAL
+    tick = grid + delay_ns
     span = _r7_span().get(k, 1.0)
     rss = 1000 + k * 100
     pd = _r7_pd().get(k, 0)
     children = "4242" if k in (0, 1, 2, 4) else ""
     return {
-        "wall_time": "", "elapsed_ms": f"{(tick - R7_ORIGIN) / 1e6:.3f}",
+        "wall_time": "", "elapsed_ms": f"{(grid - R7_BASE) / 1e6:.3f}",
         "tick_monotonic_ns": "" if missed else str(tick),
+        "grid_monotonic_ns": str(grid),
         "tick_span_ms": "" if missed else f"{span:.3f}",
         "tick_skewed": "0" if missed else ("1" if k == 4 else "0"),
         "tick_missed": "1" if missed else "0",
@@ -5923,12 +5926,12 @@ def _r7_memory_rows():
 def _r7_memory_expected():
     return {
         "window": {"start_ns": R7_BASE, "end_ns": R7_WINDOW_END},
-        "ticks": 8, "skewed": 1, "missed": 1,
-        "skewed_or_missed_pct": 25.0,
+        "ticks": 9, "skewed": 1, "missed": 1,
+        "skewed_or_missed_pct": 100.0 * 2 / 9,
         "span_p50_ms": 4.0, "span_p99_ms": 60.0, "span_max_ms": 60.0,
         "skew_error_bound_bytes": 120.0,
-        "rss_baseline_bytes": 900, "rss_peak_bytes": 1700,
-        "pair_peak_bytes": 2400,
+        "rss_baseline_bytes": 900, "rss_peak_bytes": 1800,
+        "pair_peak_bytes": 2600,
         "nosave_first_rss_bytes": 500, "nosave_last_rss_bytes": 900,
         "nosave_drift_bytes": 400,
         "pd_decrease_ticks": 1, "children_seen": 4,
@@ -6003,7 +6006,7 @@ def test_r7_control_gap_script_writes_monotonic_columns():
 def test_r7_g4_baseline_and_drift_match_and_tamper():
     rec = _r7_memory_record()
     got = adapters.g4_baseline_drift(rec, _r7_memory_rows())
-    assert got == {"rss_baseline_bytes": 900, "rss_peak_bytes": 1700,
+    assert got == {"rss_baseline_bytes": 900, "rss_peak_bytes": 1800,
                    "nosave_first_rss_bytes": 500,
                    "nosave_last_rss_bytes": 900,
                    "nosave_drift_bytes": 400}, got
@@ -6013,13 +6016,14 @@ def test_r7_g4_baseline_and_drift_match_and_tamper():
     assert any("nosave_drift_bytes" in item for item in problems), problems
 
 
-def test_r7_valkey_window_adds_ten_ticks_and_catches_tamper():
+def test_r7_valkey_window_uses_the_save_poller_first0():
     first0 = R7_BASE + 500_000_000
     end = first0 + 10 * R7_INTERVAL
-    rows = [_r7_row(k, "1" if R7_BASE + k * R7_INTERVAL < first0 else "0")
-            for k in range(-2, 13)]
+    # The sampler ticks deliberately say in_progress=0 earlier: the table
+    # derives drain_end from phases[*].save.first0_ns, not from a tick.
+    rows = [_r7_row(k, "0") for k in range(-2, 13)]
     phase = {"name": "A", "bgsave": {"send_ns": R7_BASE},
-             "drain_end_ns": end}
+             "save": {"first0_ns": first0}, "drain_end_ns": end}
     rec = {"id": {"engine": "valkey"}, "memory": {"grid_ms": 100.0,
            "phases": {"A": {"window": {"start_ns": R7_BASE,
                                        "end_ns": end}}}},
@@ -6030,6 +6034,38 @@ def test_r7_valkey_window_adds_ten_ticks_and_catches_tamper():
     phase["drain_end_ns"] = end - 1
     problems = adapters.rederive_valkey(rec, rows, 10)
     assert any("drain_end_ns" in item for item in problems), problems
+
+
+def test_r7_memory_window_is_closed_at_both_ends():
+    rec = _r7_memory_record()
+    rows = _r7_memory_rows()
+    got = adapters.memory_windows(rec, rows)
+    # k=0 is exactly start and k=8 is exactly end: both are inside.
+    assert got["A"]["rss_peak_bytes"] == 1800
+    assert got["A"]["ticks"] == 9
+    # One interval outside either end is excluded.
+    rows = [row for row in rows if not (
+        row["grid_monotonic_ns"] == str(R7_BASE - R7_INTERVAL) or
+        row["grid_monotonic_ns"] == str(R7_WINDOW_END + R7_INTERVAL))]
+    assert adapters.memory_windows(rec, rows)["A"]["ticks"] == 9
+
+
+def test_r7_missed_tick_uses_the_grid_not_elapsed_ms():
+    # Wake-to-poll delay is non-zero: the measured tick is 2.5 ms after its
+    # grid, while the missed tick sits exactly on the closed window end.
+    rec = _r7_memory_record()
+    rows = [_r7_row(k, delay_ns=R7_POLL_DELAY_NS, missed=(k == 8))
+            for k in range(-6, 10)]
+    got = adapters.memory_windows(rec, rows)
+    assert got["A"]["missed"] == 1, got
+    assert got["A"]["ticks"] == 9, got
+    # The measured tick exactly on the grid at end (k=8) is late and outside;
+    # the missed tick on the same grid is inside, because no elapsed_ms was
+    # added to the anchor.
+    rows = [_r7_row(k, delay_ns=R7_POLL_DELAY_NS, missed=False)
+            for k in range(-6, 10)]
+    got = adapters.memory_windows(rec, rows)
+    assert got["A"]["ticks"] == 8, got
 
 
 def _r7_bracket_report():
@@ -6072,17 +6108,27 @@ def test_r7_bracket_argv_and_stdout_parse():
     assert adapters.parse_bracket_stdout(text) == report
 
 
-def test_r7_rederive_cli_matches_and_refuses_a_tamper():
-    directory = scratch_dir("r7-rederive")
-    rec = _r7_memory_record()
-    rows = _r7_memory_rows()
-    record_path = directory / "rec.json"
-    csv_path = directory / "mem.csv"
-    record_path.write_text(json.dumps(rec))
-    with open(csv_path, "w", newline="") as fh:
+def _r7_write_csv(path, rows):
+    with open(path, "w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+
+
+def _r7_cli_record(record_path, csv_path):
+    rec = _r7_memory_record()
+    rec["memory"]["csv_sha256"] = adapters.sha256_file(csv_path)
+    record_path.write_text(json.dumps(rec))
+    return rec
+
+
+def test_r7_rederive_cli_matches_and_refuses_a_tamper():
+    directory = scratch_dir("r7-rederive")
+    rows = _r7_memory_rows()
+    record_path = directory / "rec.json"
+    csv_path = directory / "mem.csv"
+    _r7_write_csv(csv_path, rows)
+    rec = _r7_cli_record(record_path, csv_path)
     argv = ["--adapter", "memory", "--record", str(record_path),
             "--csv", str(csv_path), "--rederive"]
     with contextlib.redirect_stdout(io.StringIO()):
@@ -6091,6 +6137,151 @@ def test_r7_rederive_cli_matches_and_refuses_a_tamper():
     record_path.write_text(json.dumps(rec))
     with contextlib.redirect_stdout(io.StringIO()):
         assert adapters.main(argv) == 1
+
+
+def test_r7_rederive_rejects_a_wrong_evidence_sha():
+    directory = scratch_dir("r7-sha-wrong")
+    rows = _r7_memory_rows()
+    record_path = directory / "rec.json"
+    csv_path = directory / "mem.csv"
+    _r7_write_csv(csv_path, rows)
+    rec = _r7_cli_record(record_path, csv_path)
+    rec["memory"]["csv_sha256"] = "f" * 64
+    record_path.write_text(json.dumps(rec))
+    argv = ["--adapter", "memory", "--record", str(record_path),
+            "--csv", str(csv_path), "--rederive"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 2
+
+
+def test_r7_rederive_rejects_a_missing_evidence_file():
+    directory = scratch_dir("r7-sha-missing")
+    rows = _r7_memory_rows()
+    csv_path = directory / "mem.csv"
+    _r7_write_csv(csv_path, rows)
+    record_path = directory / "rec.json"
+    _r7_cli_record(record_path, csv_path)
+    missing = directory / "absent.csv"
+    argv = ["--adapter", "memory", "--record", str(record_path),
+            "--csv", str(missing), "--rederive"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 2
+
+
+def test_r7_rederive_rejects_a_truncated_csv_even_at_a_row_boundary():
+    directory = scratch_dir("r7-sha-truncated")
+    rows = _r7_memory_rows()
+    record_path = directory / "rec.json"
+    csv_path = directory / "mem.csv"
+    _r7_write_csv(csv_path, rows)
+    _r7_cli_record(record_path, csv_path)
+    # Keep whole rows, so the CSV parses: only the sha can catch it.
+    lines = csv_path.read_text().splitlines()
+    csv_path.write_text("\n".join(lines[:-2]) + "\n")
+    argv = ["--adapter", "memory", "--record", str(record_path),
+            "--csv", str(csv_path), "--rederive"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 2
+
+
+def test_r7_bracket_rederive_rejects_a_missing_key():
+    directory = scratch_dir("r7-bracket-key")
+    report = _r7_bracket_report()
+    report.pop("steal_pct_of_core")
+    json_path = directory / "bracket.json"
+    json_path.write_text(json.dumps(report))
+    rec = {"void": {"bracket": {
+        "sha256": adapters.sha256_file(json_path)}}}
+    record_path = directory / "rec.json"
+    record_path.write_text(json.dumps(rec))
+    argv = ["--adapter", "bracket", "--record", str(record_path),
+            "--json", str(json_path), "--rederive"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 2
+
+
+def test_r7_control_rederive_rejects_a_wrong_sha():
+    directory = scratch_dir("r7-control-sha")
+    rows = [{"gap_start_ns": "1200000000", "gap_end_ns": "1203000000",
+             "gap_ms": "3.000000"}]
+    csv_path = directory / "control.csv"
+    _r7_write_csv(csv_path, rows)
+    rec = {"void": {"rep_window": {"start_ns": 1_000_000_000,
+                                   "end_ns": 2_000_000_000},
+                    "control": {"sha256": "f" * 64,
+                                "gaps_in_rep_window": [
+                                    {"start_ns": 1_200_000_000,
+                                     "end_ns": 1_203_000_000,
+                                     "gap_ms": 3.0}],
+                                "max_gap_ms": 3.0}}}
+    record_path = directory / "rec.json"
+    record_path.write_text(json.dumps(rec))
+    argv = ["--adapter", "control", "--record", str(record_path),
+            "--csv", str(csv_path), "--rederive"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 2
+
+
+def test_r7_bracket_rederive_rejects_truncated_json_and_missing_file():
+    directory = scratch_dir("r7-bracket-json")
+    json_path = directory / "bracket.json"
+    json_path.write_text('{"start_time_ns": 1,')
+    rec = {"void": {"bracket": {
+        "sha256": adapters.sha256_file(json_path)}}}
+    record_path = directory / "rec.json"
+    record_path.write_text(json.dumps(rec))
+    argv = ["--adapter", "bracket", "--record", str(record_path),
+            "--json", str(json_path), "--rederive"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 2
+    argv[argv.index(str(json_path))] = str(directory / "absent.json")
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert adapters.main(argv) == 2
+
+
+R7_FAKE_BRACKET = """import argparse, json, os, time
+p = argparse.ArgumentParser()
+p.add_argument("--ready-file"); p.add_argument("--stop-file")
+p.add_argument("--series-out"); p.add_argument("--root", action="append")
+p.add_argument("--void-bracket", action="store_true")
+args, _ = p.parse_known_args()
+with open(args.ready_file, "w") as fh:
+    fh.write("ready\\n")
+with open(args.series_out, "w") as fh:
+    fh.write("t_ns,pid\\n")
+while not os.path.exists(args.stop_file):
+    time.sleep(0.01)
+print(json.dumps(REPORT))
+"""
+
+
+def test_r7_bracket_runner_spawns_supervised_with_affinity_and_series():
+    directory = scratch_dir("r7-bracket-runner")
+    script = directory / "fake_bracket.py"
+    script.write_text(R7_FAKE_BRACKET.replace(
+        "REPORT", repr(_r7_bracket_report())))
+    cores = sorted(os.sched_getaffinity(0))
+    affinity = {cores[0]}
+    supervisor = proc.ProcSupervisor(directory / "supervised")
+    runner = adapters.BracketRunner(
+        supervisor, sampler_path=script, roots=[os.getpid()],
+        rig_pid=os.getpid(), ready_file=directory / "ready",
+        stop_file=directory / "stop", spec="/s/spec.md",
+        spec_sha256="a" * 64, series_out=directory / "series.csv",
+        affinity=affinity, log_path=directory / "bracket.log")
+    # bracket_argv owns readiness, roots, affinity and --series-out.
+    child = runner.start(timeout=15)
+    try:
+        assert runner.observed_affinity == affinity
+        assert os.sched_getaffinity(child.pid) == affinity
+        assert runner.argv().count("--series-out") == 1
+        entries = proc.Registry(
+            directory / "supervised" / "registry.jsonl").load()
+        assert [entry["role"] for entry in entries] == ["bracket"]
+    finally:
+        report = runner.stop(timeout=15)
+    assert report == _r7_bracket_report()
+    assert (directory / "series.csv").exists()
 
 
 def main():

@@ -1508,6 +1508,32 @@ def test_void_bracket_requires_rig_pid():
             raise AssertionError("--void-bracket defaulted rig-pid with getppid")
 
 
+def test_void_bracket_waits_for_the_stop_file_past_the_minimum():
+    directory = scratch("void-bracket-stop")
+    spec = write_gate_spec(directory)
+    stop_file = directory / "stop"
+    ready_file = directory / "ready"
+    # The in-process sampler is its own allowlisted root; its parent is the
+    # rig for this unit test.
+    timer = threading.Timer(2.3, lambda: stop_file.write_text("stop\n"))
+    timer.start()
+    try:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = sampler.main([
+                "--void-bracket", "--root", str(os.getpid()),
+                "--rig-pid", str(os.getppid()), "--spec", str(spec),
+                "--spec-sha256", spec_sha256(spec),
+                "--ready-file", str(ready_file),
+                "--stop-file", str(stop_file)])
+    finally:
+        timer.cancel()
+    assert rc == 0, out.getvalue()
+    text = out.getvalue()
+    report = json.loads(text[text.index("{"):])
+    assert report["bracket_s"] > 2.15, report
+
+
 def test_valkey_sampler_requires_dataset_size():
     directory = scratch("valkey-s")
     spec = write_gate_spec(directory)
