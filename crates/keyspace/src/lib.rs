@@ -1049,8 +1049,10 @@ impl Db {
         // expire.c:394 assigns the whole double expression to the `mstime_t`
         // field, so the sum is truncated only once: `sample + (old - sample) *
         // factor`. Truncating the product first would be off by one while the
-        // estimate is rising (old < sample).
-        self.avg_ttl = (sample as f64 + (self.avg_ttl - sample) as f64 * factor) as i64;
+        // estimate is rising (old < sample). C wraps on the `long long`
+        // subtraction, so a near-`i64::MAX` sample must not panic in a debug
+        // build (Opus §6.1).
+        self.avg_ttl = (sample as f64 + self.avg_ttl.wrapping_sub(sample) as f64 * factor) as i64;
     }
     /// Clears the estimate when the DB has no expiring keys.
     /// port of valkey-9.1.2 expire.c:activeExpireCycle (`avg_ttl = 0` when

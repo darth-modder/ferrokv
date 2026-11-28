@@ -789,7 +789,10 @@ impl Server {
                             expired.push(key.to_vec());
                         } else {
                             // Keys yet not expired feed the average (expire.c:154-158).
-                            ttl_sum += deadline - now;
+                            // C's `ttl_sum` is a `long long` sum, so near-`i64::MAX`
+                            // deadlines wrap instead of panicking in a debug build
+                            // (Opus §6.1).
+                            ttl_sum = ttl_sum.wrapping_add(deadline.wrapping_sub(now));
                             ttl_samples += 1;
                         }
                     });
@@ -4981,6 +4984,33 @@ mod lazy_expiry_tests {
             expected,
             "one 20-key batch folds with avg_ttl_factor[0]"
         );
+    }
+
+    // Opus §6.1: C's `ttl_sum` and the `avg_ttl` blend are `long long`
+    // arithmetic, so deadlines near `i64::MAX` in one sampling batch wrap
+    // instead of trapping. In a debug build the old `+=`/`-` panicked here;
+    // release already wrapped like C. Only the absence of a panic (and that
+    // no key was expired) is asserted; the wrapped estimate is not meaningful.
+    #[test]
+    fn near_i64_max_pxat_batch_wraps_without_panicking() {
+        let mut server = Server::new();
+        server.now_ms = 1_000_000;
+        let pxat = format!("{}", i64::MAX - 1);
+        for i in 0..4u32 {
+            let key = format!("huge:{i}");
+            assert_eq!(
+                server.set(
+                    0,
+                    &args(&[b"SET", key.as_bytes(), b"v", b"PXAT", pxat.as_bytes()])
+                ),
+                simple(b"OK")
+            );
+        }
+        // A non-zero estimate makes the fold take the blend branch, so
+        // `old - sample` wraps too, not just `ttl_sum`.
+        server.store.db(0).unwrap().observe_avg_ttl(i64::MIN, 1);
+        server.expire_cycle(true);
+        assert_eq!(server.store.db(0).unwrap().expire_count(), 4);
     }
 
     #[test]
