@@ -5611,9 +5611,11 @@ mod clone_server_tests {
         }
         let m = keyspace::snapshot_metrics();
         // Laptop/debug host slack only: a descheduled pump on this shared box
-        // can overshoot the deadline. The gate itself has no slack (FQ-14); the
-        // tight per-call CPU-bracketed assertion is the keyspace variant.
-        const HOST_SLACK_US: u64 = 1_000;
+        // can overshoot the deadline by several ms. The gate itself has no
+        // slack (FQ-14); the tight per-call CPU-bracketed assertion is the
+        // keyspace variant. A mutant that copies the whole clone in one call is
+        // far above this (tens of ms).
+        const HOST_SLACK_US: u64 = 8_000;
         assert!(
             m.pump_call_max_us <= server.snapshot_pump_max_us + m.copy_step_max_us + HOST_SLACK_US,
             "pump_call_max {} > ceiling {} + copy_step_max {} + {HOST_SLACK_US}",

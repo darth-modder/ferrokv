@@ -517,9 +517,12 @@ tests=(
   gate_negative_config_names_are_rejected_without_the_feature
   pump_tail_visits_only_dirty_clones
   pump_tail_release_acceptance
+  pump_tail_release_acceptance_one_run
+  pump_tail_release_acceptance_touch
   cap_bound_pump_uses_full_budget
   head_remainder_respects_clone_ahead
   reclaim_keeps_first_step_with_pinned
+  red_retire_fold_marks_nonhead
   long_iteration_tick_reaches_floor
   pump_call_never_exceeds_ceiling_plus_step
   short_iteration_budget_unchanged
@@ -528,10 +531,14 @@ tests=(
   pending_high_water_bounded
   snapshot_metrics_record_l1_capture_entries
   config_resetstat_clears_snapshot_metrics
+  info_mem_allocator_reports_the_global_allocator
   allocator_name_reports_the_global_allocator
   chain_step_bytes_bounded
   chain_after_partial_step_bytes_bounded
   partial_on_small_entry_resumes_from_touch
+  partial_small_entry_touch_resume
+  partial_small_entry_reclaim
+  partial_small_entry_abort
   touch_huge_entry_is_own_exact_item
   fold_unpreempted_excludes_involuntary_calls
   copy_step_max_latch_records_the_max_setting_call
@@ -541,6 +548,7 @@ tests=(
   latch_bracket_costs_at_most_5us
   clone_entries_copied_counts_own_items_and_small_partials
   pump_call_cpu_bracket_within_budget
+  thread_active_expiry_of_attached_uncaptured_huge_field
   copy_step_spin_raises_copy_step_max_on_cpu
   copy_step_sleep_is_never_voidable
   copy_step_spin_and_sleep_are_exclusive

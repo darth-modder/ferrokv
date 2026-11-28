@@ -106,12 +106,15 @@
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(100 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
+1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht_a, mk(v)));
+1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht_b, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(super::super::hashtable_add(head_ht, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(super::super::hashtable_add(ht, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-66	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+67	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
+1	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht_b);
 1	crates/encodings/src/hashtable_view.rs	let mut tm2 = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let mut tm_a = TableMut::__mint(ht_a);
 1	crates/encodings/src/hashtable_view.rs	let mut tm_b = TableMut::__mint(ht_b);
@@ -174,6 +177,7 @@
 1	crates/keyspace/tests/ui/mint_forge.rs	let _cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };
 1	crates/keyspace/tests/ui/mint_forge.rs	let f = encodings::hashtable::TableMut::mint;
 1	crates/keyspace/tests/ui/write_held.rs	let mut cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };
+1	crates/server/src/commands.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach + test delay.
 1	crates/server/src/gate_negative.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the only sanctioned setter site (4e-2h carry (a)).
 1	crates/server/src/snapshot.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct attach (H1).
 1	crates/server/src/snapshot.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach (2a-iii server tests).

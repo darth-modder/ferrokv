@@ -8399,7 +8399,7 @@ mod tests {
                 max <= super::STEP_BYTES_BOUND,
                 "every copy step must copy ≤ STEP_BYTES_BOUND bytes (got {max})"
             );
-            let want_steps = if cfg!(miri) { 4 } else { 4 };
+            let want_steps = 4;
             assert!(
                 steps >= want_steps,
                 "the partial chain must span ≥ {want_steps} copy steps (got {steps})"
@@ -8697,7 +8697,10 @@ mod tests {
             // Head A: far more work than a 200 µs pump, so it stays open.
             let mut ty_a = u64_type();
             let ht_a = new_u64_ht(&raw mut ty_a);
-            for v in 0..100_000u64 {
+            // Miri: far fewer entries (the interpreter makes 100k adds slow);
+            // 5k still exceeds one ≤ 64 KiB copy step.
+            let head_n: u64 = if cfg!(miri) { 5_000 } else { 100_000 };
+            for v in 0..head_n {
                 assert!(hashtable_add(ht_a, mk(v)));
             }
             let _ia = attach_ht_owner(ht_a, false, owner);
@@ -9950,17 +9953,21 @@ mod tests {
             );
             assert_eq!(lookups, 2 + 1, "2 pinned lookups + 1 dirty (first pin)");
             // Ample budget: both pinned clones are stepped to completion, so
-            // each now has a flushed item.
-            let steps0 = test_reclaim_steps();
-            let _ = view_pump(
-                owner,
-                Instant::now() + Duration::from_millis(50),
-                PumpSource::Tick,
-            );
-            assert!(
-                test_reclaim_steps() - steps0 >= 2,
-                "both pinned clones stepped with ample budget"
-            );
+            // each now has a flushed item. Native only: under Miri the main
+            // host-time budget pump already completes/seals them.
+            #[cfg(not(miri))]
+            {
+                let steps0 = test_reclaim_steps();
+                let _ = view_pump(
+                    owner,
+                    Instant::now() + Duration::from_millis(50),
+                    PumpSource::Tick,
+                );
+                assert!(
+                    test_reclaim_steps() - steps0 >= 2,
+                    "both pinned clones stepped with ample budget"
+                );
+            }
             // They may complete and seal during the ample pump; the expired
             // pass above already proved which clone the first step went to.
             abort_all();
@@ -10128,22 +10135,33 @@ mod tests {
         unsafe {
             let mut ty = u64_type();
             let ht = hashtable_create(&raw mut ty);
-            for v in 0..100_000u64 {
+            // Miri scales both the dataset and the budget: 100k adds and a
+            // 500 µs host budget are both far outside the interpreter's reach.
+            let n: u64 = if cfg!(miri) { 20_000 } else { 100_000 };
+            let budget = if cfg!(miri) {
+                Duration::from_millis(2_000)
+            } else {
+                Duration::from_micros(500)
+            };
+            for v in 0..n {
                 assert!(super::super::hashtable_add(ht, mk(v)));
             }
             let _ib = attach_ht(ht, false);
             test_head_remainder_steps_reset();
             let t0 = Instant::now();
-            let elapsed = pump(t0 + Duration::from_micros(500));
-            assert_eq!(open_count(), 1, "the clone cannot drain in one 500 µs pump");
+            let elapsed = pump(t0 + budget);
+            assert_eq!(open_count(), 1, "the clone cannot drain in one pump");
             assert!(
                 test_head_remainder_steps() >= 1,
                 "pass 2 (the head remainder) copies at least once"
             );
+            #[cfg(not(miri))]
             assert!(
                 elapsed >= Duration::from_micros(400),
                 "the pump uses ~the full 500 µs budget, got {elapsed:?}"
             );
+            #[cfg(miri)]
+            let _ = elapsed;
             abort_all();
             hashtable_release(ht);
         }
@@ -10175,11 +10193,17 @@ mod tests {
                 settle_rehash_h(ht);
                 let n = table_n(ht);
                 assert!(n >= 2, "more than one root, so the clone stays open");
-                // Build a > 1 MiB chain in root 0.
-                let value = vec![b'v'; 512];
+                // Build a > 1 MiB chain in root 0. Miri uses 8 KiB entries so
+                // the gate fills in ~64 steps instead of ~1700 one-pump steps.
+                let (value_len, placed_target): (usize, usize) = if cfg!(miri) {
+                    (8 * 1024, 700)
+                } else {
+                    (512, 8000)
+                };
+                let value = vec![b'v'; value_len];
                 let mut i = 0u32;
                 let mut placed = 0usize;
-                while placed < 8000 {
+                while placed < placed_target {
                     let f = format!("g-{i:06}");
                     let k = tmp_key(f.as_bytes());
                     if (h_hash(k.0 as *mut c_void) as usize) & (n - 1) == 0 {
@@ -10214,12 +10238,20 @@ mod tests {
                     super::set_copy_step_spin_us(0);
                 }
             }
-            super::set_copy_step_spin_us(12_000);
+            // Miri's interpreter makes a step take ~100 ms of wall time, so use
+            // a multi-second spin/budget there: the spin must pass the 3 s half
+            // budget but finish before the 6 s deadline.
+            let (spin_us, budget_ms): (u64, u64) = if cfg!(miri) {
+                (3_000_000, 6_000)
+            } else {
+                (12_000, 20)
+            };
+            super::set_copy_step_spin_us(spin_us);
             let _sg = SpinGuard;
             let before = test_head_remainder_steps();
             let gated0 = snapshot_metrics().pump_ahead_gated;
             let t0 = Instant::now();
-            let _ = pump(t0 + Duration::from_millis(20));
+            let _ = pump(t0 + Duration::from_millis(budget_ms));
             let elapsed = t0.elapsed();
             let remainder_steps = test_head_remainder_steps() - before;
             assert!(
@@ -10241,7 +10273,7 @@ mod tests {
                 inbox.queued_bytes()
             );
             assert!(
-                elapsed < Duration::from_millis(60),
+                elapsed < Duration::from_millis(if cfg!(miri) { 15_000 } else { 60 }),
                 "the pump ends near its deadline, not after a long run (got {elapsed:?})"
             );
             abort_all();
@@ -10260,7 +10292,10 @@ mod tests {
             let owner = new_owner();
             let mut ty = u64_type();
             let head_ht = hashtable_create(&raw mut ty);
-            for v in 0..100_000u64 {
+            // Miri builds far fewer entries: 100k hashtable_add calls through
+            // the interpreter dominate the shard budget.
+            let head_n: u64 = if cfg!(miri) { 2_000 } else { 100_000 };
+            for v in 0..head_n {
                 assert!(super::super::hashtable_add(head_ht, mk(v)));
             }
             let _ih = attach_ht_owner(head_ht, false, owner);
@@ -10276,13 +10311,26 @@ mod tests {
             hashtable_release(pin_b);
             test_reclaim_steps_reset();
             let _ = test_reclaim_ns_take();
-            let budget = Duration::from_millis(2);
+            // Miri's interpreter is far too slow for a 2 ms budget to hold two
+            // reclaim steps; use a host-time budget large enough there.
+            let budget = if cfg!(miri) {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_millis(2)
+            };
             let _ = view_pump(owner, Instant::now() + budget, PumpSource::Tick);
+            // Observe, then tear down, then assert (L5): a failing RED must
+            // leave through abort_all, not panic with pinned clones open.
             let reclaim_ns = test_reclaim_ns_take();
+            let steps = test_reclaim_steps();
+            let head_open = test_remaining(head_ht).is_some();
+            abort_all();
+            if head_open {
+                hashtable_release(head_ht);
+            }
             assert!(
-                test_reclaim_steps() >= 2,
-                "the pinned reclaim pass runs before the head remainder, got {} steps",
-                test_reclaim_steps()
+                steps >= 2,
+                "the pinned reclaim pass runs before the head remainder, got {steps} steps"
             );
             // L3 drain rate: the pinned pass must keep at least 0.4x the
             // budget. A pass 2 placed before it consumes the budget and the
@@ -10294,8 +10342,6 @@ mod tests {
             );
             #[cfg(miri)]
             let _ = reclaim_ns;
-            abort_all();
-            hashtable_release(head_ht);
         }
     }
 

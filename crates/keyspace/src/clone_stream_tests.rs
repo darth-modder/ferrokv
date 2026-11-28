@@ -2302,6 +2302,7 @@ fn scheme_c_same_run_cross_db_move_refused_at_start() {
 /// at least 90 % must remain and every remaining call must stay within
 /// `budget + copy_step_max + 100 µs` of CPU; one violation fails, with no
 /// retries. With FQ-1's O(dirty) tail the honest tail is ≤ 25 µs.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -2318,6 +2319,7 @@ fn thread_cpu_ns() -> u64 {
 
 #[cfg_attr(debug_assertions, ignore)]
 #[cfg(not(miri))]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[test]
 fn pump_call_cpu_bracket_within_budget() {
     let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());

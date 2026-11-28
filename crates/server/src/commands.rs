@@ -4367,6 +4367,7 @@ mod lazy_expiry_tests {
     /// RESETSTAT clears the four server-side per-run event-loop fields, the
     /// engine counters (a capture, a pump step and the latch) and the five
     /// latch fields, as seen in INFO.
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach + test delay.
     #[test]
     fn config_resetstat_clears_snapshot_metrics() {
         /// A clone-capable sink that drains at once (no writer backpressure).
