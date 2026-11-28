@@ -482,7 +482,9 @@ class EngineSession:
                 "tail": proc.stdout[-4000:].decode(errors="replace")}
 
     def debug_digest(self):
-        reply = self.connect().cmd("DEBUG", "DIGEST")
+        client = self.connect()
+        client.sock.settimeout(120.0)
+        reply = client.cmd("DEBUG", "DIGEST")
         if isinstance(reply, dataset.Err):
             raise EngineError(f"DEBUG DIGEST failed: {reply!r}")
         return reply.decode()
@@ -528,6 +530,7 @@ class EngineSession:
                     f"verifying Valkey DBSIZE {dbsize!r} != {expected_dbsize}")
             digest_value = None
             if digest:
+                client.sock.settimeout(120.0)
                 digest_value = client.cmd("DEBUG", "DIGEST")
                 if isinstance(digest_value, dataset.Err):
                     raise EngineError(f"DEBUG DIGEST failed: {digest_value!r}")
