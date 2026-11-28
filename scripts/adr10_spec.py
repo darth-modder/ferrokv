@@ -34,9 +34,9 @@ import re
 from pathlib import Path
 
 # The dev-only prose table below was rewritten against gate-spec v7 and is
-# re-pinned to v8.4.  It is a cross-check of the prose, never a gate input:
+# re-pinned to v8.5.  It is a cross-check of the prose, never a gate input:
 # gate mode refuses to run it.
-PROSE_SHA256 = "51f5275a1f41bb1a66209f37cb82d6dc4d45a436f6480aca723bf9f6853a5d78"
+PROSE_SHA256 = "64d99f0ab0f699e89745b24ff919604edb0c473f30b8276e70194fcef2594853"
 
 YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 FORMULA_FACTOR = re.compile(r"\s*([0-9]+(?:\.[0-9]+)?)\s*\*")

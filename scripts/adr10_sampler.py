@@ -205,6 +205,7 @@ def memory_config(path):
     skew_fail_fraction = gate_spec(path).num(
         "common.memory_sampler.skew_fail_pct")
     warmup_spin_ms = _number(node, "tick_warmup_spin_ms", path)
+    info_rtt_probe_samples = _number(node, "info_rtt_probe_samples", path)
     bound = node.get("skew_error_bound")
     if not isinstance(bound, str):
         sys.exit(f"{path}: common.memory_sampler.skew_error_bound is missing")
@@ -218,6 +219,7 @@ def memory_config(path):
         "skew_max_ms": skew_max_ms,
         "skew_fail_fraction": skew_fail_fraction,
         "tick_warmup_spin_ms": warmup_spin_ms,
+        "info_rtt_probe_samples": int(info_rtt_probe_samples),
         "skew_bound_min_bytes":
             int(minimum.group(1).replace(",", "")) * 1024 * 1024,
         "skew_bound_pct_of_S": float(percent.group(1)),
@@ -337,6 +339,11 @@ def info_sample(client):
 
 def info_fields(client):
     return info_sample(client)[0]
+
+
+def info_rtt_probe(client, samples):
+    """The idle pre-grid probe: `samples` two-section samples, one RTT each."""
+    return [info_sample(client) for _ in range(int(samples))]
 
 
 def read_int(path, key, scale=1):
@@ -1271,13 +1278,21 @@ def run_sampler(args):
     signal.signal(signal.SIGTERM, _stop)
 
     client = Client(args.address)
-    fields_map = info_fields(client)
+    # Idle pre-grid probe (v8.5 `common.memory_sampler.info_rtt_probe`): after
+    # the RDB is loaded and before the save poller, the loadgen and the grid
+    # origin, the sampler times `info_rtt_probe_samples` two-section samples.
+    # The last probe's fields also validate the required counters, so the probe
+    # is the whole pre-grid INFO traffic (m2probe ruling §3).
+    probe = info_rtt_probe(client, mcfg["info_rtt_probe_samples"])
+    if not probe:
+        sys.exit("common.memory_sampler.info_rtt_probe_samples must be >= 1")
+    fields_map = probe[-1][0]
     missing = validate_required(fields_map, required)
     if missing:
         sys.exit(f"missing required INFO counters for {args.engine}: "
                  + ", ".join(missing))
-    # `INFO server` is not polled: the two-section sample above must stay the
-    # whole INFO traffic (m2probe ruling §3).  Verify the pid through /proc.
+    # `INFO server` is not polled: the two-section samples above are the whole
+    # INFO traffic.  Verify the pid through /proc.
     if proc_stat_full(args.pid) is None:
         sys.exit(f"--pid {args.pid} is not a live process")
     discovered = sorted(key for key in fields_map if key.startswith(PREFIXES))
@@ -1291,7 +1306,6 @@ def run_sampler(args):
     skew_fail_fraction = float(mcfg["skew_fail_fraction"])
     warmup_spin_ms = float(mcfg["tick_warmup_spin_ms"])
     bound_limit = skew_bound_limit(mcfg, args.dataset_size_bytes)
-    start = time.monotonic_ns()  # CLOCK_MONOTONIC absolute grid origin
     grid = 0
     previous_read_end = None
     rows = 0
@@ -1301,6 +1315,7 @@ def run_sampler(args):
     samples_with_error = 0
     spans = []
     info_rtts = []
+    window_info_rtts = []
     ticks = []
     window_spans = []
     pair_series = []
@@ -1339,8 +1354,26 @@ def run_sampler(args):
                 "pair_peak_bytes",
                 "mem_available_bytes",
                 "sample_error",
+                "probe",
             ]
         )
+        # Marked pre-grid probe rows (`probe` = 1): the idle RTT samples the
+        # adapter selects; they are not grid ticks and carry no pair memory.
+        for values, info_rtt_ms in probe:
+            probe_row = [
+                datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                "", "", "", "", "0", "0", f"{info_rtt_ms:.6f}",
+            ]
+            probe_row.extend(values.get(name, "") for name in fields)
+            probe_row.extend([str(args.pid), "", "", "", "", "", "", "", "",
+                              ""])
+            probe_row.append("1")
+            writer.writerow(probe_row)
+        fh.flush()
+        # READY only after the probe (v8.5): r9 may now start the save poller
+        # and the loadgen.
+        print("READY", flush=True)
+        start = time.monotonic_ns()  # CLOCK_MONOTONIC absolute grid origin
         while not _STOP:
             grid += 1
             grid_ns = start + grid * interval_ns
@@ -1372,7 +1405,7 @@ def run_sampler(args):
                 ]
                 missed_row.extend("" for _ in fields)
                 missed_row.extend([str(args.pid), "", "", "", "", "", "",
-                                   "", "", "missed"])
+                                   "", "", "missed", ""])
                 writer.writerow(missed_row)
                 fh.flush()
                 continue
@@ -1411,6 +1444,7 @@ def run_sampler(args):
                 window_ticks += 1
                 window_measured += 1
                 window_spans.append(span_ms)
+                window_info_rtts.append(info_rtt_ms)
                 if skewed:
                     window_skewed += 1
                     window_invalid += 1
@@ -1442,6 +1476,7 @@ def run_sampler(args):
                 str(peak),
                 "" if available is None else str(available),
                 error,
+                "",
             ])
             writer.writerow(row)
             fh.flush()
@@ -1480,6 +1515,10 @@ def run_sampler(args):
         miss_bound = max(miss_bound, max(0, after - before))
     # Span statistics cover the measurement window, not the whole run.
     span_stats = tick_span_stats(window_spans if windowed else spans)
+    # v8.5: the idle pre-grid probe gives the rule input (`info_rtt_idle_ms`);
+    # the per-tick in-window RTT is report-only (p50/p99/max).
+    idle_rtt_ms = statistics.median(rtt for _values, rtt in probe)
+    rtt_stats = tick_span_stats(window_info_rtts if windowed else info_rtts)
     print(json.dumps({
         "mode": "sample",
         "samples": rows,
@@ -1509,9 +1548,11 @@ def run_sampler(args):
         "tick_span_ms_p50": span_stats["p50"],
         "tick_span_ms_p99": span_stats["p99"],
         "tick_span_ms_max": span_stats["max"],
-        "info_rtt_ms_p50": tick_span_stats(info_rtts)["p50"],
-        "info_rtt_ms_p99": tick_span_stats(info_rtts)["p99"],
-        "info_rtt_ms_max": tick_span_stats(info_rtts)["max"],
+        "info_rtt_probe_samples": len(probe),
+        "info_rtt_idle_ms": idle_rtt_ms,
+        "info_rtt_p50_ms": rtt_stats["p50"],
+        "info_rtt_p99_ms": rtt_stats["p99"],
+        "info_rtt_max_ms": rtt_stats["max"],
         "out": args.out,
     }))
     return 0

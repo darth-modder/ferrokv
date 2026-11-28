@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -113,16 +114,25 @@ def verify_evidence_sha(path, expected):
             f"{expected}")
 
 
-def _timed_rows(rows):
-    """(grid_ns, row, missed) for every row, sorted by grid time.
+def _is_probe(row):
+    """A marked pre-grid probe row (v8.5 `info_rtt_probe`)."""
+    return row.get("probe") == "1"
 
-    Measured rows carry `tick_monotonic_ns`, the point the sampler takes
-    immediately before the parent read.  A missed row carries only the grid's
-    own `grid_monotonic_ns` (`start + grid * interval` on CLOCK_MONOTONIC, the
-    same clock as `tick_ns`), so no `elapsed_ms` reconstruction is used.
+
+def _timed_rows(rows):
+    """(grid_ns, row, missed) for every grid row, sorted by grid time.
+
+    Marked pre-grid probe rows are skipped: they are idle RTT samples, not
+    grid ticks.  Measured rows carry `tick_monotonic_ns`, the point the
+    sampler takes immediately before the parent read.  A missed row carries
+    only the grid's own `grid_monotonic_ns` (`start + grid * interval` on
+    CLOCK_MONOTONIC, the same clock as `tick_ns`), so no `elapsed_ms`
+    reconstruction is used.
     """
     timed = []
     for row in rows:
+        if _is_probe(row):
+            continue
         missed = _text(row, "tick_missed") == "1"
         if missed:
             grid = _text(row, "grid_monotonic_ns")
@@ -264,6 +274,31 @@ def memory_windows(record, rows):
     return result
 
 
+def info_rtt_stats(record, rows):
+    """The v8.5 RTT rows: idle median plus the in-window p99/max.
+
+    Probe rows are the marked pre-grid samples; the idle value is their
+    median.  The in-window per-tick RTT (report-only) is summarised over the
+    measured grid rows inside the rep window.  There is deliberately no
+    `info_rtt_p50_ms` key (A1-N1): p50 stays in the CSV and sampler summary.
+    """
+    probe = [_need_float(row, "info_rtt_ms") for row in rows
+             if _is_probe(row)]
+    if not probe:
+        raise AdapterError("no marked probe rows in the memory CSV")
+    window = _need(record, "void", "rep_window")
+    start = int(_need(window, "start_ns"))
+    end = int(_need(window, "end_ns"))
+    rtts = []
+    for tick, row, missed in _timed_rows(rows):
+        if not missed and start <= tick <= end:
+            rtts.append(_need_float(row, "info_rtt_ms"))
+    stats = _span_stats(rtts)
+    return {"info_rtt_idle_ms": statistics.median(probe),
+            "info_rtt_p99_ms": stats["p99"],
+            "info_rtt_max_ms": stats["max"]}
+
+
 def rederive_memory(record, rows):
     computed = memory_windows(record, rows)
     stored = _need(record, "memory", "phases")
@@ -273,6 +308,8 @@ def rederive_memory(record, rows):
             problems.append(f"memory.phases.{name}: missing from record")
             continue
         _compare(f"memory.phases.{name}", entry, stored[name], problems)
+    _compare("memory", info_rtt_stats(record, rows),
+             _need(record, "memory"), problems)
     return problems
 
 

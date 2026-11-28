@@ -119,6 +119,8 @@ common:
     skew_max_ms: 50
     skew_fail_pct: 5
     tick_warmup_spin_ms: 2
+    info_rtt_probe_samples: 5
+    info_rtt_invalid_ms: 2
     skew_error_bound: "skew_error_bound_bytes = max over window ticks of [span_ms(t) / interval_ms * max(0, sumPD(t) - sumPD(t_prev))]; a Valkey rep with skew_error_bound_bytes > max(16 MiB, 1% of S) is invalid"
   void:
     idle_calibration:

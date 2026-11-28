@@ -8,7 +8,7 @@ Pytest-free, like adr10_tests.py:
 The prose/consistency/plan tests build their fixtures in memory; the real
 gate-spec is used when it is reachable (ADR10_GATE_SPEC, else the pinned
 step4/gate-spec.md of record).  The r3/r3b cell-state tests therefore run with
-both `ADR10_GATE_SPEC` (the pinned v8.4 spec) and `ADR10_FIELD_TABLE` set; they
+both `ADR10_GATE_SPEC` (the pinned v8.5 spec) and `ADR10_FIELD_TABLE` set; they
 write only under `ADR10_TEST_SCRATCH` (or the r3 scratch tree), never /tmp.
 """
 import ast
@@ -22,16 +22,19 @@ import math
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tokenize
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
-SPEC_SHA256 = "51f5275a1f41bb1a66209f37cb82d6dc4d45a436f6480aca723bf9f6853a5d78"
+SPEC_SHA256 = "64d99f0ab0f699e89745b24ff919604edb0c473f30b8276e70194fcef2594853"
 
 
 def load(name):
@@ -71,7 +74,7 @@ def real_spec():
     path = gate_spec_path()
     if path is None:
         raise AssertionError(
-            "the pinned v8.4 gate-spec is not reachable; pinned sha "
+            "the pinned v8.5 gate-spec is not reachable; pinned sha "
             f"{SPEC_SHA256}; set ADR10_GATE_SPEC")
     return spec.load(str(path), SPEC_SHA256)
 
@@ -612,6 +615,7 @@ def numeric_leaf_paths(node, prefix=""):
 # override addition (e.g. the L2 `fill_pct_hard`, `ceiling_min_us_for_red`)
 # shrinks it; adding a list leaf that has no unit-bearing parent key grows it.
 RAW_ONLY_NUMERIC_LEAVES = {
+    'common.memory_sampler.info_rtt_probe_samples',
     'cells.G1.negproof_attach_sleep.factor_over_bar',
     'cells.G1.reps',
     'cells.G1.retest_trigger_ms_over_valkey_median_fork',
@@ -1317,6 +1321,8 @@ def f1_record():
         "memory": {"grid_ms": 100.0, "skew_max_ms": 50.0,
                    "csv_path": f"{rd}/mem.csv", "csv_sha256": H("mem:" + rep),
                    "sampler_rc": 0,
+                   "info_rtt_idle_ms": 0.21, "info_rtt_p99_ms": 0.9,
+                   "info_rtt_max_ms": 1.4,
                    "phases": {
                        "A": _memwin(3_008_455_000_000, 3_009_250_000_000,
                                     131_198_976, 131_203_072, 131_203_072,
@@ -1534,6 +1540,8 @@ def f3_record():
     rec["memory"] = {"grid_ms": 100.0, "skew_max_ms": 50.0,
                      "csv_path": f"{rd}/mem.csv",
                      "csv_sha256": H("mem:" + rep), "sampler_rc": 0,
+                     "info_rtt_idle_ms": 0.21, "info_rtt_p99_ms": 0.9,
+                     "info_rtt_max_ms": 1.4,
                      "phases": {"writefree": _memwin(
                          3_082_500_000_000, 3_083_280_000_000,
                          131_198_976, 131_198_976, 131_198_976,
@@ -2941,10 +2949,13 @@ def cell_event_attempt(number=1, cells=("c",), engine="ferrokv-default",
 
 
 def cell_event_rep(number, outcome, engine="ferrokv-default", cells=("c",),
-                   criterion=None, rep_id="r"):
-    return ("rep_done", {"attempt_no": number, "rep_id": rep_id,
-                         "engine": engine, "cells": list(cells),
-                         "outcome": outcome, "criterion": criterion})
+                   criterion=None, rep_id="r", reasons=None):
+    payload = {"attempt_no": number, "rep_id": rep_id,
+               "engine": engine, "cells": list(cells),
+               "outcome": outcome, "criterion": criterion}
+    if reasons is not None:
+        payload["reasons"] = list(reasons)
+    return ("rep_done", payload)
 
 
 def full_rep_record(outcome="VALID", engine="ferrokv-default"):
@@ -2990,6 +3001,23 @@ def test_cellstate_invalid_cap_is_rig_blocked_not_a_stop():
     assert state["stop_run"] is False
     assert state["cells"]["c"]["state"] == "RIG_BLOCKED"
     assert state["cells"]["c"]["invalid"]["ferrokv-default"] == 3
+
+
+def test_cellstate_rig_perturbed_counts_under_invalid_rep_cap():
+    # A1-N2: rig_perturbed is an ordinary INVALID reason under invalid_rep_cap.
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(),
+        cell_event_rep(1, "INVALID", reasons=["rig_perturbed"]),
+        cell_event_rep(1, "INVALID", reasons=["rig_perturbed"]),
+        cell_event_rep(1, "INVALID", reasons=["rig_perturbed"]),
+    )
+    state = cellstate.fold(events, loaded)
+    assert state["integrity"] == [], state["integrity"]
+    assert state["stop_run"] is False
+    assert state["cells"]["c"]["state"] == "RIG_BLOCKED"
+    assert state["cells"]["c"]["invalid"]["ferrokv-default"] == 3
+    assert state["cells"]["c"]["invalid_reasons"] == ["rig_perturbed"] * 3
 
 
 def test_cellstate_inconclusive_third_is_host_unfit():
@@ -4831,6 +4859,40 @@ def test_regression_FT_11_wire_validity():
     assert got["outcome"] == "INVALID" and got["reasons"][0] == "wire_validity"
 
 
+def test_r7b_rig_perturbed_boundaries():
+    # A-1 / v8.5: strictly > 2 ms on the idle probe, both engines.
+    rec = f1_record()
+    rec["memory"]["info_rtt_idle_ms"] = 2.5
+    got = _classify(rec)
+    assert got["outcome"] == "INVALID", got
+    assert got["reasons"] == ["rig_perturbed"], got
+    assert got["reasons"][0] in records.ENUMS["INVALID_REASONS"]
+
+    rec = f2_record()
+    rec["memory"]["info_rtt_idle_ms"] = 2.5
+    got = _classify(rec)
+    assert got["outcome"] == "INVALID", got
+    assert got["reasons"] == ["rig_perturbed"], got
+
+    rec = f1_record()
+    rec["memory"]["info_rtt_idle_ms"] = 2.0
+    assert _classify(rec)["outcome"] == "VALID"
+
+    rec = f1_record()
+    rec["memory"]["info_rtt_idle_ms"] = 0.3
+    rec["memory"]["info_rtt_max_ms"] = 40.0
+    assert _classify(rec)["outcome"] == "VALID"
+
+
+def test_r7b_p50_is_not_a_record_field():
+    # A1-N1: the record has no info_rtt_p50_ms row (memory is a closed OBJ).
+    rec = f1_record()
+    rec["memory"]["info_rtt_p50_ms"] = 0.5
+    got = _classify(rec)
+    assert got["outcome"] == "ERROR", got
+    assert any("info_rtt_p50_ms" in item for item in got["reasons"]), got
+
+
 def test_regression_FT_12_per_key_relative_grammar():
     rec = f1_record()
     assert rec["phases"][0]["first_write"]["per_key"][0]["send_ns"] == \
@@ -5916,11 +5978,24 @@ def _r7_row(k, in_progress="0", delay_ns=0, missed=None):
         "pair_peak_bytes": "",
         "mem_available_bytes": "",
         "sample_error": "missed" if missed else "",
+        "probe": "",
     }
 
 
+def _r7_probe_row(k, rtt_ms):
+    row = _r7_row(k)
+    row["probe"] = "1"
+    row["info_rtt_ms"] = f"{rtt_ms:.6f}"
+    return row
+
+
+R7_PROBE_RTTS = (0.2, 0.3, 0.4, 0.5, 0.6)
+
+
 def _r7_memory_rows():
-    return [_r7_row(k) for k in range(-6, 10)]
+    probes = [_r7_probe_row(-15 + index, rtt)
+              for index, rtt in enumerate(R7_PROBE_RTTS)]
+    return probes + [_r7_row(k) for k in range(-6, 10)]
 
 
 def _r7_memory_expected():
@@ -5938,15 +6013,23 @@ def _r7_memory_expected():
     }
 
 
+R7_INFO_EXPECTED = {"info_rtt_idle_ms": 0.4,
+                    "info_rtt_p99_ms": 0.5,
+                    "info_rtt_max_ms": 0.5}
+
+
 def _r7_memory_record(engine="ferrokv-default"):
     return {
         "id": {"engine": engine},
         "memory": {"grid_ms": 100.0,
+                   **copy.deepcopy(R7_INFO_EXPECTED),
                    "phases": {"A": copy.deepcopy(_r7_memory_expected())}},
         "phases": [{"name": "A", "loadgen": {},
                     "bgsave": {"send_ns": R7_BASE},
                     "drain_end_ns": R7_WINDOW_END,
                     "nosave_duration_ns": 500_000_000}],
+        "void": {"rep_window": {"start_ns": R7_BASE,
+                                "end_ns": R7_WINDOW_END}},
     }
 
 
@@ -5962,6 +6045,22 @@ def test_r7_memory_rederive_catches_a_one_unit_tamper():
     rec["memory"]["phases"]["A"]["ticks"] += 1
     problems = adapters.rederive_memory(rec, _r7_memory_rows())
     assert any("ticks" in item for item in problems), problems
+
+
+def test_r7_info_rtt_rederive_matches_and_catches_a_tamper():
+    rec = _r7_memory_record()
+    rows = _r7_memory_rows()
+    got = adapters.info_rtt_stats(rec, rows)
+    assert got == R7_INFO_EXPECTED, got
+    # A1-N1: p50 never goes into the record.
+    assert "info_rtt_p50_ms" not in got
+    assert adapters.rederive_memory(rec, rows) == []
+    for key in ("info_rtt_idle_ms", "info_rtt_p99_ms",
+                "info_rtt_max_ms"):
+        tampered = _r7_memory_record()
+        tampered["memory"][key] += 1.0
+        problems = adapters.rederive_memory(tampered, rows)
+        assert any(key in item for item in problems), (key, problems)
 
 
 def test_r7_control_gap_inside_the_window_is_found():
@@ -6237,6 +6336,104 @@ def test_r7_bracket_rederive_rejects_truncated_json_and_missing_file():
     argv[argv.index(str(json_path))] = str(directory / "absent.json")
     with contextlib.redirect_stdout(io.StringIO()):
         assert adapters.main(argv) == 2
+
+
+def _r7b_info_body(names):
+    lines = ["# Persistence"]
+    for name in names:
+        lines.append(f"{name}:1")
+    return ("\r\n".join(lines) + "\r\n").encode()
+
+
+def _r7b_fake_info_server(body, stop_file, stop_after_pairs):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    log = []
+
+    def serve():
+        connection, _ = server.accept()
+        reader = connection.makefile("rb")
+        pairs = 0
+        try:
+            while True:
+                header = reader.readline()
+                if not header or header[:1] != b"*":
+                    break
+                args = []
+                for _ in range(int(header[1:])):
+                    length = int(reader.readline()[1:])
+                    args.append(reader.read(length).decode())
+                    reader.read(2)
+                log.append(args)
+                connection.sendall(b"$%d\r\n%s\r\n" % (len(body), body))
+                if args == ["INFO", "memory"]:
+                    pairs += 1
+                    if pairs >= stop_after_pairs:
+                        Path(stop_file).write_text("stop\n")
+        finally:
+            reader.close()
+            connection.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return server, port, log, thread
+
+
+def test_r7b_probe_then_grid_command_log_on_both_engines():
+    # v8.5 `info_rtt_probe`: exactly 5 two-section probe samples, then the grid
+    # pairs.  Nothing else (no plain INFO, no INFO everything) on either engine.
+    directory = scratch_dir("r7b-resp")
+    saved = (sampler._SPEC_SHA256, dict(sampler._SPEC_MODELS), sampler._STOP)
+    sampler._SPEC_SHA256 = SPEC_SHA256
+    sampler._STOP = False
+    try:
+        for engine in ("ferrovk", "valkey"):
+            out = directory / f"mem-{engine}.csv"
+            stop = directory / f"stop-{engine}"
+            required = sampler.required_fields(engine, False)
+            server, port, log, thread = _r7b_fake_info_server(
+                _r7b_info_body(required), stop, 5 + 3)
+            try:
+                args = types.SimpleNamespace(
+                    address=f"127.0.0.1:{port}", pid=os.getpid(),
+                    engine=engine, l_cell=False, spec=real_spec().path,
+                    spec_sha256=SPEC_SHA256, out=str(out),
+                    interval_ms=5.0, duration=0.0, stop_file=str(stop),
+                    window_start_ms=None, window_end_ms=None,
+                    dataset_size_bytes=1 << 30)
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = sampler.run_sampler(args)
+            finally:
+                server.close()
+                thread.join(timeout=5)
+            assert rc == 0
+            pair = [["INFO", "persistence"], ["INFO", "memory"]]
+            assert log[:10] == pair * 5, log[:20]
+            rest = log[10:]
+            assert rest and len(rest) % 2 == 0, rest
+            for index in range(0, len(rest), 2):
+                assert rest[index:index + 2] == pair, rest
+            text = stdout.getvalue()
+            assert text.startswith("READY\n"), text[:40]
+            report = json.loads(text[text.index("{"):])
+            assert report["info_rtt_probe_samples"] == 5
+            for key in ("info_rtt_idle_ms", "info_rtt_p50_ms",
+                        "info_rtt_p99_ms", "info_rtt_max_ms"):
+                assert key in report, key
+            with out.open(newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            assert len(rows) > 5
+            assert all(row["probe"] == "1" for row in rows[:5]), rows[:5]
+            assert all(row["probe"] == "" for row in rows[5:]), rows[5:]
+    finally:
+        sampler._SPEC_SHA256 = saved[0]
+        sampler._SPEC_MODELS.clear()
+        sampler._SPEC_MODELS.update(saved[1])
+        sampler._STOP = saved[2]
 
 
 R7_FAKE_BRACKET = """import argparse, json, os, time
