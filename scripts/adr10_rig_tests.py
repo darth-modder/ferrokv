@@ -6115,24 +6115,83 @@ def test_r7_g4_baseline_and_drift_match_and_tamper():
     assert any("nosave_drift_bytes" in item for item in problems), problems
 
 
+def _r7_valkey_rows(first0, end):
+    # One in-progress tick per grid until the save poller's first0, then 0.
+    # The range covers `drain_end_ns` (10 extra ticks) with margin.
+    return [_r7_row(k, in_progress=(
+                "1" if R7_BASE + k * R7_INTERVAL < first0 else "0"),
+                missed=False)
+            for k in range(-2, 21)]
+
+
+def _r7_valkey_record(first0, end):
+    phase = {"name": "A", "bgsave": {"send_ns": R7_BASE},
+             "save": {"first0_ns": first0}, "drain_end_ns": end}
+    return {"id": {"engine": "valkey"}, "memory": {"grid_ms": 100.0,
+            "phases": {"A": {"window": {"start_ns": R7_BASE,
+                                        "end_ns": end}}}},
+            "phases": [phase]}
+
+
 def test_r7_valkey_window_uses_the_save_poller_first0():
     first0 = R7_BASE + 500_000_000
     end = first0 + 10 * R7_INTERVAL
-    # The sampler ticks deliberately say in_progress=0 earlier: the table
-    # derives drain_end from phases[*].save.first0_ns, not from a tick.
-    rows = [_r7_row(k, "0") for k in range(-2, 13)]
-    phase = {"name": "A", "bgsave": {"send_ns": R7_BASE},
-             "save": {"first0_ns": first0}, "drain_end_ns": end}
-    rec = {"id": {"engine": "valkey"}, "memory": {"grid_ms": 100.0,
-           "phases": {"A": {"window": {"start_ns": R7_BASE,
-                                       "end_ns": end}}}},
-           "phases": [phase]}
+    rows = _r7_valkey_rows(first0, end)
+    rec = _r7_valkey_record(first0, end)
     assert adapters.valkey_windows(rec, rows, 10)["A"][
         "drain_end_ns"] == end
     assert adapters.rederive_valkey(rec, rows, 10) == []
-    phase["drain_end_ns"] = end - 1
+    rec["phases"][0]["drain_end_ns"] = end - 1
     problems = adapters.rederive_valkey(rec, rows, 10)
     assert any("drain_end_ns" in item for item in problems), problems
+
+
+def test_r7_valkey_rederive_checks_the_pinned_csv_transition():
+    first0 = R7_BASE + 500_000_000
+    end = first0 + 10 * R7_INTERVAL
+    rec = _r7_valkey_record(first0, end)
+    rows = _r7_valkey_rows(first0, end)
+    assert adapters.rederive_valkey(rec, rows, 10) == []
+    # The review's tampered rows: every tick shifted and still in progress.
+    tampered = []
+    for row in rows:
+        row = dict(row)
+        for key in ("tick_monotonic_ns", "grid_monotonic_ns"):
+            row[key] = str(int(row[key]) + 7_777_777)
+        row["rdb_bgsave_in_progress"] = "1"
+        tampered.append(row)
+    problems = adapters.rederive_valkey(rec, tampered, 10)
+    assert problems, "a CSV with no 1 -> 0 transition was accepted"
+    # A first0 that is too late for the last in-progress row also fails.
+    late = first0 + 3 * R7_INTERVAL
+    rec_late = _r7_valkey_record(late, late + 10 * R7_INTERVAL)
+    problems = adapters.rederive_valkey(rec_late, rows, 10)
+    assert any("first0_ns" in item for item in problems), problems
+
+
+def test_r7_valkey_rederive_requires_rows_up_to_drain_end():
+    first0 = R7_BASE + 500_000_000
+    end = first0 + 10 * R7_INTERVAL
+    rec = _r7_valkey_record(first0, end)
+    rows = [row for row in _r7_valkey_rows(first0, end)
+            if int(row["grid_monotonic_ns"]) < end]
+    problems = adapters.rederive_valkey(rec, rows, 10)
+    assert any("drain_end_ns" in item for item in problems), problems
+
+
+def test_r7_valkey_rederive_rejects_a_fabricated_first0_drain_pair():
+    first0 = R7_BASE + 500_000_000
+    end = first0 + 10 * R7_INTERVAL
+    rows = _r7_valkey_rows(first0, end)
+    shifted_first0 = first0 + 3 * R7_INTERVAL
+    shifted_end = shifted_first0 + 10 * R7_INTERVAL
+    rec = _r7_valkey_record(shifted_first0, shifted_end)
+    rec["memory"]["phases"]["A"]["window"]["end_ns"] = shifted_end
+    # The internal D pair agrees; only the pinned CSV can catch it.
+    assert adapters.valkey_windows(rec, rows, 10)["A"][
+        "drain_end_ns"] == shifted_end
+    problems = adapters.rederive_valkey(rec, rows, 10)
+    assert problems, "a fabricated first0/drain pair disagreed with the CSV"
 
 
 def test_r7_memory_window_is_closed_at_both_ends():
@@ -6203,8 +6262,61 @@ def test_r7_bracket_argv_and_stdout_parse():
     assert argv.count("--root") == 2
     assert "--ready-file" in argv and "--stop-file" in argv
     report = _r7_bracket_report()
-    text = "READY\n" + json.dumps(report, indent=2) + "\n"
+    text = json.dumps(report, indent=2) + "\n"
     assert adapters.parse_bracket_stdout(text) == report
+
+
+def test_r7_bracket_stdout_requires_exactly_one_json_document():
+    report = _r7_bracket_report()
+    text = json.dumps(report, indent=2) + "\n"
+    for bad in ("READY\n" + text, text + text, "", "   ", "not json",
+                text + "\ntrailing"):
+        try:
+            adapters.parse_bracket_stdout(bad)
+        except adapters.AdapterError:
+            pass
+        else:
+            raise AssertionError(f"accepted a non-single JSON document: {bad!r}")
+
+
+def test_r7_bracket_result_refuses_null_or_non_iterable_lists():
+    for key in ("uncovered_identities", "head_set"):
+        for bad in (None, 3, "text", {"pid": 1}):
+            report = _r7_bracket_report()
+            report[key] = bad
+            try:
+                adapters.bracket_result(report)
+            except adapters.AdapterError:
+                pass
+            else:
+                raise AssertionError(f"{key}={bad!r} was accepted")
+    report = _r7_bracket_report()
+    report["head_set"] = [None]
+    try:
+        adapters.bracket_result(report)
+    except adapters.AdapterError:
+        pass
+    else:
+        raise AssertionError("a null identity was accepted")
+
+
+def test_r7_load_spec_requires_the_record_spec_pin():
+    path = real_spec().path
+    args = types.SimpleNamespace(spec=str(path), spec_sha256=SPEC_SHA256)
+    for record in ({"prov": {}}, {}):
+        try:
+            adapters._load_spec(args, record)
+        except adapters.AdapterError:
+            pass
+        else:
+            raise AssertionError("a record without prov.spec_sha256 passed")
+    assert adapters._load_spec(args, {"prov": {"spec_sha256": SPEC_SHA256}})
+    try:
+        adapters._load_spec(args, {"prov": {"spec_sha256": "0" * 64}})
+    except adapters.AdapterError:
+        pass
+    else:
+        raise AssertionError("a mismatched prov.spec_sha256 passed")
 
 
 def _r7_write_csv(path, rows):
@@ -6442,6 +6554,8 @@ p.add_argument("--ready-file"); p.add_argument("--stop-file")
 p.add_argument("--series-out"); p.add_argument("--root", action="append")
 p.add_argument("--void-bracket", action="store_true")
 args, _ = p.parse_known_args()
+assert str(os.getppid()) in (args.root or []), (args.root, os.getppid())
+SLOW
 with open(args.ready_file, "w") as fh:
     fh.write("ready\\n")
 with open(args.series_out, "w") as fh:
@@ -6452,11 +6566,17 @@ print(json.dumps(REPORT))
 """
 
 
+def _r7_fake_bracket(directory, name="fake_bracket.py", slow=0.0):
+    script = directory / name
+    script.write_text(R7_FAKE_BRACKET.replace(
+        "REPORT", repr(_r7_bracket_report())).replace(
+        "SLOW", f"time.sleep({slow!r})" if slow else ""))
+    return script
+
+
 def test_r7_bracket_runner_spawns_supervised_with_affinity_and_series():
     directory = scratch_dir("r7-bracket-runner")
-    script = directory / "fake_bracket.py"
-    script.write_text(R7_FAKE_BRACKET.replace(
-        "REPORT", repr(_r7_bracket_report())))
+    script = _r7_fake_bracket(directory)
     cores = sorted(os.sched_getaffinity(0))
     affinity = {cores[0]}
     supervisor = proc.ProcSupervisor(directory / "supervised")
@@ -6472,6 +6592,7 @@ def test_r7_bracket_runner_spawns_supervised_with_affinity_and_series():
         assert runner.observed_affinity == affinity
         assert os.sched_getaffinity(child.pid) == affinity
         assert runner.argv().count("--series-out") == 1
+        assert runner.ready_path.read_text() == f"{child.pid} {runner.nonce}\n"
         entries = proc.Registry(
             directory / "supervised" / "registry.jsonl").load()
         assert [entry["role"] for entry in entries] == ["bracket"]
@@ -6479,6 +6600,76 @@ def test_r7_bracket_runner_spawns_supervised_with_affinity_and_series():
         report = runner.stop(timeout=15)
     assert report == _r7_bracket_report()
     assert (directory / "series.csv").exists()
+
+
+def test_r7_bracket_start_waits_for_this_brackets_ready():
+    directory = scratch_dir("r7-bracket-stale-ready")
+    script = _r7_fake_bracket(directory, slow=1.2)
+    stale = directory / "ready"
+    stale.write_text("999 stale-nonce\n")
+    cores = sorted(os.sched_getaffinity(0))
+    runner = adapters.BracketRunner(
+        proc.ProcSupervisor(directory / "supervised"),
+        sampler_path=script, roots=[os.getpid()], rig_pid=os.getpid(),
+        ready_file=stale, stop_file=directory / "stop", spec="/s/spec.md",
+        spec_sha256="a" * 64, series_out=directory / "series.csv",
+        affinity={cores[0]}, log_path=directory / "bracket.log")
+    began = time.monotonic()
+    child = runner.start(timeout=15)
+    elapsed = time.monotonic() - began
+    try:
+        assert elapsed >= 1.0, elapsed
+        assert runner.ready_path.read_text() == f"{child.pid} {runner.nonce}\n"
+        assert stale.read_text() == "999 stale-nonce\n"
+    finally:
+        runner.stop(timeout=15)
+
+
+def test_r7_bracket_start_refuses_an_existing_log():
+    directory = scratch_dir("r7-bracket-log-exists")
+    script = _r7_fake_bracket(directory)
+    cores = sorted(os.sched_getaffinity(0))
+    log = directory / "bracket.log"
+    log.write_text("prior document\n")
+    runner = adapters.BracketRunner(
+        proc.ProcSupervisor(directory / "supervised"),
+        sampler_path=script, roots=[os.getpid()], rig_pid=os.getpid(),
+        ready_file=directory / "ready", stop_file=directory / "stop",
+        spec="/s/spec.md", spec_sha256="a" * 64,
+        series_out=directory / "series.csv", affinity={cores[0]},
+        log_path=log)
+    try:
+        runner.start(timeout=5)
+    except adapters.BracketRunError:
+        pass
+    else:
+        runner.child.kill()
+        raise AssertionError("a pre-existing bracket log was accepted")
+    assert log.read_text() == "prior document\n"
+
+
+def test_r7_bracket_start_refuses_an_existing_ready_for_the_nonce():
+    directory = scratch_dir("r7-bracket-ready-exists")
+    script = _r7_fake_bracket(directory)
+    cores = sorted(os.sched_getaffinity(0))
+    nonce = "fixed-nonce"
+    outer = adapters.bracket_ready_path(directory / "ready", nonce)
+    outer.write_text("stale\n")
+    runner = adapters.BracketRunner(
+        proc.ProcSupervisor(directory / "supervised"),
+        sampler_path=script, roots=[os.getpid()], rig_pid=os.getpid(),
+        ready_file=directory / "ready", stop_file=directory / "stop",
+        spec="/s/spec.md", spec_sha256="a" * 64,
+        series_out=directory / "series.csv", affinity={cores[0]},
+        log_path=directory / "bracket.log", nonce=nonce)
+    try:
+        runner.start(timeout=5)
+    except adapters.BracketRunError:
+        pass
+    else:
+        runner.child.kill()
+        raise AssertionError("a pre-existing nonce ready file was accepted")
+    assert outer.read_text() == "stale\n"
 
 
 def main():
