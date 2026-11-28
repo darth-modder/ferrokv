@@ -725,6 +725,214 @@ impl VolKey {
     }
 }
 
+/// The Db's key table (`Db::keys`) and expiry index (`Db::expires`), behind
+/// one private wrapper so every key an INFO section touches is counted in one
+/// place.
+///
+/// Production builds compile this away: the wrapper is a single-field newtype
+/// and every method is a thin `#[inline]` delegation to the same `HashTable`
+/// call the Db used to make, with no counter. Under `cfg(any(test, feature =
+/// "test-hooks"))` each method that reads, writes, or scans a key bumps
+/// `visits` once per key touched; `Db::key_visits` sums the two wrappers. The
+/// point is that no per-accessor `note_key_visit()` call is needed (or
+/// possible to forget): `Db::object`, `Db::dup_object`, every write lookup,
+/// `free_effort_of`, `remove_entry`, the snapshot walks and the volatile
+/// helpers all go through here.
+///
+/// `no_db_method_bypasses_the_key_table_wrapper` reads this file and fails if
+/// a `Db` method reaches around the wrapper to the inner table.
+struct KeyTable {
+    table: HashTable,
+    /// Test hook: keys touched through this table so far. Bumped by the
+    /// wrapper, never by a caller.
+    #[cfg(any(test, feature = "test-hooks"))]
+    visits: std::cell::Cell<u64>,
+}
+
+impl KeyTable {
+    fn new() -> Self {
+        Self {
+            table: HashTable::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            visits: std::cell::Cell::new(0),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn note_visit(&self) {
+        self.visits.set(self.visits.get() + 1);
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[inline(always)]
+    fn note_visit(&self) {}
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn visits(&self) -> u64 {
+        self.visits.get()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn reset_visits(&self) {
+        self.visits.set(0);
+    }
+
+    // Key-touching accessors: one `note_visit` per key read, written, or
+    // yielded by a scan. Production inlines the no-op away.
+    fn get(&mut self, key: &[u8]) -> Option<EntryPtr> {
+        self.note_visit();
+        self.table.get(key)
+    }
+
+    fn find_ref(&mut self, key: &[u8]) -> Option<table::FindRef<'_>> {
+        self.note_visit();
+        self.table.find_ref(key)
+    }
+
+    fn insert(&mut self, entry: EntryPtr) {
+        self.note_visit();
+        self.table.insert(entry);
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Option<EntryPtr> {
+        self.note_visit();
+        self.table.remove(key)
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn remove_with<F: FnOnce(EntryPtr)>(&mut self, key: &[u8], on_remove: F) -> Option<EntryPtr> {
+        self.note_visit();
+        self.table.remove_with(key, on_remove)
+    }
+
+    fn scan_collect(&mut self, cursor: usize) -> (usize, Vec<EntryPtr>) {
+        let (next, entries) = self.table.scan_collect(cursor);
+        #[cfg(any(test, feature = "test-hooks"))]
+        for _ in 0..entries.len() {
+            self.note_visit();
+        }
+        (next, entries)
+    }
+
+    fn for_each<F: FnMut(EntryPtr)>(&self, f: F) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let mut f = f;
+            self.table.for_each(|entry| {
+                self.note_visit();
+                f(entry);
+            });
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        self.table.for_each(f);
+    }
+
+    // Metadata/index accessors: they do not touch an individual key, so they
+    // are not counted.
+    fn len(&self) -> usize {
+        self.table.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    fn policy(&self) -> ResizePolicy {
+        self.table.policy()
+    }
+
+    fn set_policy(&mut self, policy: ResizePolicy) {
+        self.table.set_policy(policy);
+    }
+
+    fn rehashing(&self) -> bool {
+        self.table.rehashing()
+    }
+
+    fn table_bytes(&self) -> usize {
+        self.table.table_bytes()
+    }
+
+    fn active_capacity(&self) -> usize {
+        self.table.active_capacity()
+    }
+
+    fn child_buckets(&self) -> usize {
+        self.table.child_buckets()
+    }
+
+    fn prefetch_bucket(&self, key: &[u8]) -> u64 {
+        self.table.prefetch_bucket(key)
+    }
+
+    fn prefetch_entry(&self, hash: u64) {
+        self.table.prefetch_entry(hash);
+    }
+
+    fn rehash_microseconds(&mut self, budget: u64) -> usize {
+        self.table.rehash_microseconds(budget)
+    }
+
+    fn rehash_step(&mut self) -> bool {
+        self.table.rehash_step()
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn pause_inc(&mut self) {
+        self.table.pause += 1;
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn pause_dec(&mut self) {
+        self.table.pause -= 1;
+    }
+
+    fn rehash_cursor(&self) -> Option<usize> {
+        self.table.rehash_idx
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn start_snapshot_access(&mut self) -> table::SnapshotView {
+        self.table.start_snapshot_access()
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn end_snapshot_access(&mut self) {
+        self.table.end_snapshot_access();
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn hard_expand_needed(&self) -> bool {
+        self.table.hard_expand_needed()
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn hard_expand_fill_pct(&self) -> u64 {
+        self.table.hard_expand_fill_pct()
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn snapshot_metadata_bytes(&self) -> usize {
+        self.table.snapshot_metadata_bytes()
+    }
+
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    fn snapshot_chain_publishes(&self) -> usize {
+        self.table.snapshot_chain_publishes
+    }
+
+    /// Consume the wrapper, e.g. to hand the table to the lazy-free path.
+    fn into_inner(self) -> HashTable {
+        self.table
+    }
+}
+
+impl Default for KeyTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct Db {
     db_index: u32,
     /// The store this Db belongs to (MED-1). Every clone attached by this Db
@@ -732,8 +940,8 @@ pub struct Db {
     /// sixteen Dbs with its own owner; a `Db` built standalone (`Db::new`) gets
     /// a fresh one.
     owner: view::Owner,
-    keys: HashTable,
-    expires: HashTable,
+    keys: KeyTable,
+    expires: KeyTable,
     /// `INFO keyspace` `avg_ttl` estimate (port of valkey-9.1.2
     /// `serverDb.expiry[KEYS].avg_ttl`): a running value the active-expire
     /// sampler folds samples into (`expire.c:activeExpireCycle`, the
@@ -744,12 +952,6 @@ pub struct Db {
     /// test resets this and asserts INFO performs no per-key TTL lookups.
     #[cfg(any(test, feature = "test-hooks"))]
     expire_lookups: u64,
-    /// Test hook: per-key lookups and scan steps on this DB so far. The
-    /// `info_sections_touch_no_keys` regression test resets this and asserts no
-    /// INFO section touches the keyspace, so a section added later that starts
-    /// walking keys is caught even if it does not call [`Db::expire`].
-    #[cfg(any(test, feature = "test-hooks"))]
-    key_visits: u64,
     /// Keys whose hash tracks field expiry (port of valkey-9.1.2
     /// `serverDb.keys_with_volatile_items`): a dense vec of key bytes (no
     /// hash-table slack, no per-key heap for short keys). Each tracked hash
@@ -848,13 +1050,11 @@ impl Db {
         Self {
             db_index,
             owner,
-            keys: HashTable::new(),
-            expires: HashTable::new(),
+            keys: KeyTable::new(),
+            expires: KeyTable::new(),
             avg_ttl: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             expire_lookups: 0,
-            #[cfg(any(test, feature = "test-hooks"))]
-            key_visits: 0,
             volatile_keys: volatile_index::VolatileKeys::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             volatile_early_returns: 0,
@@ -928,8 +1128,6 @@ impl Db {
     /// clone). Only called from `note_large`'s remove branch, which established
     /// that `key` is a hashtable hash/set.
     fn marked_collection_at(&mut self, key: &[u8]) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         let Some(entry) = self.keys.get(key) else {
             return false;
         };
@@ -1074,17 +1272,14 @@ impl Db {
     /// Test hook: clear [`Db::key_visits`] before an INFO section is issued.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn reset_key_visits(&mut self) {
-        self.key_visits = 0;
+        self.keys.reset_visits();
+        self.expires.reset_visits();
     }
-    /// Test hook: see [`Db::reset_key_visits`].
+    /// Test hook: see [`Db::reset_key_visits`]. Counts every key touched
+    /// through the `keys` and `expires` wrappers (reads, writes, scan steps).
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn key_visits(&self) -> u64 {
-        self.key_visits
-    }
-    /// Count one per-key lookup or one key visited by a scan step.
-    #[cfg(any(test, feature = "test-hooks"))]
-    fn note_key_visit(&mut self) {
-        self.key_visits += 1;
+        self.keys.visits() + self.expires.visits()
     }
     // port of valkey-9.1.2 db.c:dbTrackKeyWithVolatileItems
     /// Records that `key` holds a value with volatile (expiring sub-)items.
@@ -1100,8 +1295,6 @@ impl Db {
     /// A detached shell (its value moved out by `take_object`, not yet
     /// removed) reads as absent; callers untrack while live instead.
     fn volatile_table(&mut self, key: &[u8]) -> Option<*mut encodings::hashtable::Hashtable> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         let e = self.keys.get(key)?;
         if e.is_string() {
             return None;
@@ -1240,11 +1433,13 @@ impl Db {
     /// Whether `key` is tracked in the volatile index (test/debug helper;
     /// the write paths use the table metadata directly). It scans, but it is
     /// not a hot-path scan, so it uses the uncounted iterator and never moves
-    /// the tripwire.
+    /// the HIGH 1 tripwire. It is still a key walk, so each visited element
+    /// bumps `key_visits` (the INFO no-keys guard).
     pub fn has_volatile(&self, key: &[u8]) -> bool {
-        self.volatile_keys
-            .iter_uncounted()
-            .any(|k| k.as_bytes() == key)
+        self.volatile_keys.iter_uncounted().any(|k| {
+            self.keys.note_visit();
+            k.as_bytes() == key
+        })
     }
     /// Up to `max` tracked keys starting at `cursor` (wrapping around),
     /// like the FIELDS job's scan from `db->expiry[FIELDS].cursor` over
@@ -1259,6 +1454,7 @@ impl Db {
         let n = max.min(len);
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
+            self.keys.note_visit();
             out.push(self.volatile_keys[(start + i) % len].as_bytes().to_vec());
         }
         let next = if start + n >= len { 0 } else { start + n };
@@ -1343,7 +1539,7 @@ impl Db {
         self.keys.set_policy(ResizePolicy::Forbid);
         self.expires.set_policy(ResizePolicy::Forbid);
         let table = self.keys.start_snapshot_access();
-        self.expires.pause += 1;
+        self.expires.pause_inc();
         self.thread_snapshot = Some(ThreadSnapshot {
             epoch: self.epoch,
             control,
@@ -1562,7 +1758,7 @@ impl Db {
         }
         if let Some(snapshot) = self.thread_snapshot.take() {
             self.keys.end_snapshot_access();
-            self.expires.pause -= 1;
+            self.expires.pause_dec();
             self.keys.set_policy(snapshot.prior_policy);
             self.expires.set_policy(snapshot.prior_policy);
             // The reader is done (asserted above): release every executor-side table
@@ -1671,8 +1867,6 @@ impl Db {
         touch: bool,
         is_due: impl FnOnce(i64) -> bool,
     ) -> Lookup {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         let Some(entry) = self.keys.get(key) else {
             return Lookup::Missing;
         };
@@ -1703,8 +1897,6 @@ impl Db {
     /// The string value of `key`. A value object has no string bytes: it reads as absent
     /// here, so use [`Db::key_type`] or [`Db::contains`] to test for existence.
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         self.keys
             .get(key)
             .filter(|e| e.is_string())
@@ -1712,15 +1904,11 @@ impl Db {
     }
     /// Whether `key` exists, whatever its type.
     pub fn contains(&mut self, key: &[u8]) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         self.keys.get(key).is_some()
     }
     /// The string value of `key`: `Ok(None)` for a missing key, and a [`WrongType`] error
     /// (not a panic) for a value object, which has no string bytes.
     pub fn get_string(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, WrongType> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         match self.keys.get(key) {
             None => Ok(None),
             Some(entry) if entry.is_string() => Ok(Some(entry.value())),
@@ -1729,8 +1917,6 @@ impl Db {
     }
     /// Read a value and refresh its LRU word (`lookupKey()` without `LOOKUP_NOTOUCH`).
     pub fn get_touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         let entry = self.keys.get(key)?;
         if !no_touch() {
             entry.set_lru(lru_clock(), self.lru_needs_cas());
@@ -1740,21 +1926,15 @@ impl Db {
     /// Test-only: refresh the LRU word of a string key, as a read does.
     #[cfg(all(test, feature = "snapshot-thread"))]
     pub(crate) fn get_touch_if_string(&mut self, key: &[u8]) {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         if self.keys.get(key).is_some_and(EntryPtr::is_string) {
             self.get_touch(key);
         }
     }
     /// The LRU word of a key (`robj->lru`).
     pub fn lru(&mut self, key: &[u8]) -> Option<u32> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         self.keys.get(key).map(EntryPtr::lru)
     }
     pub fn get_ref(&mut self, key: &[u8]) -> Option<&[u8]> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         let entry = self.keys.get(key)?;
         // SAFETY: `entry` points into `self.keys`, which is uniquely borrowed for this call;
         // nothing frees entries before the returned slice is done with.
@@ -1764,21 +1944,16 @@ impl Db {
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.expire_lookups += 1;
-            self.note_key_visit();
         }
         self.keys.get(key).and_then(EntryPtr::expire)
     }
     pub fn encoding(&mut self, key: &[u8]) -> Option<Encoding> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         self.keys.get(key).map(EntryPtr::encoding)
     }
     /// Request size of the key's object allocation (robj, optional expire slot, embedded key and
     /// embedded value) and the byte length of its value. The allocator size class and the
     /// separate SDS allocation of a raw value are the caller's concern.
     pub fn object_layout(&mut self, key: &[u8]) -> Option<ObjectLayout> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         self.keys.get(key).map(|e| ObjectLayout {
             encoding: e.encoding(),
             object_size: e.size(),
@@ -2145,8 +2320,6 @@ impl Db {
     }
     /// SDS allocation state of a raw string that was grown after creation.
     pub fn sds_state(&mut self, key: &[u8]) -> Option<SdsState> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         self.keys.get(key).and_then(EntryPtr::sds_state)
     }
     /// Replace or add a string value the way `db.c:dbSetValue`/`dbAdd` followed by `setExpire`
@@ -2339,8 +2512,6 @@ impl Db {
     }
     /// The object type of a key (strings are `ObjType::String`).
     pub fn key_type(&mut self, key: &[u8]) -> Option<ObjType> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.note_key_visit();
         self.keys.get(key).map(EntryPtr::obj_type)
     }
 
@@ -3820,8 +3991,8 @@ impl Db {
         let count = self.keys.len();
         let mut old = Self::new_for_index_owned(self.db_index, self.owner);
         std::mem::swap(self, &mut old);
-        let keys = std::mem::take(&mut old.keys);
-        let expires = std::mem::take(&mut old.expires);
+        let keys = std::mem::take(&mut old.keys).into_inner();
+        let expires = std::mem::take(&mut old.expires).into_inner();
         // `old` now holds empty tables: dropping it frees nothing. The expires index holds
         // no ownership (see `Db::drop`); the bio thread destroys the entries through `keys`
         // and drops both tables.
@@ -3838,8 +4009,6 @@ impl Db {
     pub(crate) fn scan<F: FnMut(EntryPtr)>(&mut self, cursor: usize, mut f: F) -> usize {
         let (next, entries) = self.keys.scan_collect(cursor);
         for e in entries {
-            #[cfg(any(test, feature = "test-hooks"))]
-            self.note_key_visit();
             f(e);
         }
         next
@@ -3864,8 +4033,6 @@ impl Db {
             .map(|entry| (entry.key().to_vec(), entry.expire().unwrap_or_default()))
             .collect::<Vec<_>>();
         for (key, deadline) in items {
-            #[cfg(any(test, feature = "test-hooks"))]
-            self.note_key_visit();
             f(self, &key, deadline);
         }
         next
@@ -3892,12 +4059,12 @@ impl Db {
     /// Chains the key table published while a snapshot's access was active. Test-only.
     #[cfg(all(test, feature = "snapshot-thread"))]
     pub(crate) fn snapshot_chain_publishes(&self) -> usize {
-        self.keys.snapshot_chain_publishes
+        self.keys.snapshot_chain_publishes()
     }
     /// Position of the rehash cursor, or `None` when not rehashing. Test-only.
     #[doc(hidden)]
     pub fn rehash_cursor(&self) -> Option<usize> {
-        self.keys.rehash_idx
+        self.keys.rehash_cursor()
     }
     /// Advance both tables' incremental rehash by one bucket regardless of resize policy.
     /// Test-only hook so a snapshot test can force rehash under `Avoid`; mirrors the two
@@ -5935,7 +6102,10 @@ mod tests {
         for i in 0..n {
             db.set(format!("c{i}").as_bytes(), b"payload", None);
         }
-        assert!(db.keys.children[0] > 0, "chained child buckets expected");
+        assert!(
+            db.keys.table.children[0] > 0,
+            "chained child buckets expected"
+        );
         db.set_policy(ResizePolicy::Allow);
         db.set(b"trigger", b"v", Some(2));
         assert!(db.keys.rehashing());
@@ -6170,4 +6340,131 @@ mod tests {
     }
     #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
     alloc_acct::install_global_allocator!();
+}
+
+/// The source-level guard for the one-place key-table instrumentation.
+#[cfg(test)]
+mod key_table_guard_tests {
+    const SRC: &str = include_str!("lib.rs");
+
+    /// The byte index of the `}` matching the `{` at `open`.
+    fn matching_brace(src: &str, open: usize) -> usize {
+        let bytes = src.as_bytes();
+        assert_eq!(bytes[open], b'{', "expected a block open");
+        let mut depth = 0usize;
+        for (i, &byte) in bytes.iter().enumerate().skip(open) {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced braces in the scanned source");
+    }
+
+    /// The body of `fn name` as found in `impl_body` (from the first `{` to its
+    /// match).
+    fn method_body<'a>(impl_body: &'a str, name: &str) -> &'a str {
+        let needle = format!("fn {name}");
+        let start = impl_body
+            .find(&needle)
+            .unwrap_or_else(|| panic!("wrapper has no `{needle}`"));
+        let rest = &impl_body[start..];
+        let open = start + rest.find('{').expect("method has no body");
+        let end = matching_brace(impl_body, open);
+        &impl_body[open..=end]
+    }
+
+    /// Every `Db` access to the key table or the expiry index must go through
+    /// the single private `KeyTable` wrapper (`Db::keys` / `Db::expires`),
+    /// whose methods count each key touched in `key_visits`. This test reads
+    /// the crate source and fails if a `Db` method reaches around the wrapper
+    /// to the inner `HashTable` (or calls a method the wrapper does not
+    /// define).
+    ///
+    /// The allowlist is exactly the wrapper itself: `impl KeyTable`. Its
+    /// methods are the only names a `Db` field access may call, and only that
+    /// block may name the inner `table` field.
+    #[test]
+    fn no_db_method_bypasses_the_key_table_wrapper() {
+        let needles = [concat!("self.", "keys"), concat!("self.", "expires")];
+        let impl_start = SRC
+            .find("\nimpl KeyTable {")
+            .expect("KeyTable wrapper impl not found")
+            + 1;
+        let open = impl_start + SRC[impl_start..].find('{').expect("impl has no body");
+        let close = matching_brace(SRC, open);
+        let impl_body = &SRC[open..=close];
+
+        // The wrapper surface: every `fn` in the impl. A `Db` field access may
+        // only call one of these.
+        let mut methods = std::collections::HashSet::new();
+        for part in impl_body.split("fn ").skip(1) {
+            let name: String = part
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            assert!(!name.is_empty(), "malformed `fn` in the wrapper impl");
+            methods.insert(name);
+        }
+        assert!(
+            methods.contains("get") && methods.contains("for_each"),
+            "wrapper surface missing key accessors: {methods:?}"
+        );
+
+        // Each method that reads, writes, or scans a key must bump the counter.
+        for name in [
+            "get",
+            "find_ref",
+            "insert",
+            "remove",
+            "remove_with",
+            "scan_collect",
+            "for_each",
+        ] {
+            assert!(
+                method_body(impl_body, name).contains("note_visit"),
+                "KeyTable::{name} does not count the key it touches"
+            );
+        }
+
+        for needle in needles {
+            let mut search = 0usize;
+            while let Some(rel) = SRC[search..].find(needle) {
+                let at = search + rel;
+                search = at + needle.len();
+                if (open..=close).contains(&at) {
+                    continue;
+                }
+                let line_start = SRC[..at].rfind('\n').map_or(0, |i| i + 1);
+                if SRC[line_start..].trim_start().starts_with("//") {
+                    continue;
+                }
+                let line = SRC[..at].matches('\n').count() + 1;
+                let after = &SRC[at + needle.len()..];
+                let after = after.trim_start();
+                let Some(after) = after.strip_prefix('.') else {
+                    panic!(
+                        "line {line}: bare `{needle}` outside the KeyTable wrapper; \
+                         every key access must go through a wrapper method"
+                    );
+                };
+                let method: String = after
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                assert!(
+                    methods.contains(&method),
+                    "line {line}: `{needle}.{method}` is not a KeyTable wrapper \
+                     method; route the access through the wrapper so it is counted"
+                );
+            }
+        }
+    }
 }
