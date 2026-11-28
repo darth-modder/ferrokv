@@ -486,6 +486,9 @@ tests=(
   # near-i64::MAX deadlines wrap like C in a debug build.
   info_sections_touch_no_keys
   near_i64_max_pxat_batch_wraps_without_panicking
+  # INFO keyspace O(1) fix3: the source guard that all key-table access goes
+  # through the single counted KeyTable wrapper.
+  no_db_method_bypasses_the_key_table_wrapper
   # ADR-0010 (c) 4b fix1b: Fable amendment counters.
   view_pump_calls_are_tick_only_and_wait_calls_separate
   snapshot_pump_calls_are_tick_only_and_wait_calls_separate
