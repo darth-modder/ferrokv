@@ -21,6 +21,18 @@ loadgen_max_duration_s = 3600
 # The engine module computes max(floor, per_gib * dataset GiB).
 digest_timeout_s_per_gib = 600
 digest_timeout_floor_s = 60
+# valkey-check-rdb reads the whole dump, so its wait scales the same way.
+check_rdb_timeout_s_per_gib = 600
+check_rdb_timeout_floor_s = 60
+# A verifying Valkey loads the whole dump, so its load wait scales too.
+valkey_load_timeout_s_per_gib = 600
+valkey_load_timeout_floor_s = 60
+# Fixed socket budgets: one connection's connect/RTT, and the port-open window.
+socket_timeout_s = 5
+connect_window_s = 2
+# Fixed process-stop budgets: SIGTERM -> wait -> SIGKILL floor.
+engine_stop_timeout_s = 60
+valkey_stop_timeout_s = 30
 
 # FQ-10 / FQ-33: the frozen gate-CLI flags a gate record may not carry.
 FORBIDDEN_GATE_FLAGS = ("--short", "--reps", "--max-configs", "--g15-loads",
@@ -61,6 +73,14 @@ MECHANICS = {
     "loadgen_max_duration_s": _constant(loadgen_max_duration_s),
     "digest_timeout_s_per_gib": _constant(digest_timeout_s_per_gib),
     "digest_timeout_floor_s": _constant(digest_timeout_floor_s),
+    "check_rdb_timeout_s_per_gib": _constant(check_rdb_timeout_s_per_gib),
+    "check_rdb_timeout_floor_s": _constant(check_rdb_timeout_floor_s),
+    "valkey_load_timeout_s_per_gib": _constant(valkey_load_timeout_s_per_gib),
+    "valkey_load_timeout_floor_s": _constant(valkey_load_timeout_floor_s),
+    "socket_timeout_s": _constant(socket_timeout_s),
+    "connect_window_s": _constant(connect_window_s),
+    "engine_stop_timeout_s": _constant(engine_stop_timeout_s),
+    "valkey_stop_timeout_s": _constant(valkey_stop_timeout_s),
     "save_poll_s": save_poll_s,
     "r1_warmup_s": r1_warmup_s,
     "drain_timeout_s_per_byte": drain_timeout_s_per_byte,

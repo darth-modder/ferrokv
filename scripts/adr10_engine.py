@@ -51,6 +51,7 @@ SHIPPED_DEFAULT_KEYS = (
     "dbfilename", "enable-debug-command",
 )
 HOOKS_KEY = "snapshot-test-attach-sleep-us"
+PINNED_CONFIG_KEYS = SHIPPED_DEFAULT_KEYS + (HOOKS_KEY,)
 DUMP_NAME = "dump.rdb"
 INPUT_NAME = "input.rdb"
 
@@ -70,11 +71,30 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _size_scaled_timeout_s(per_gib, floor, dataset_bytes):
+    """max(floor, per_gib x dataset GiB); the rig's one scale rule."""
+    return max(floor, per_gib * (float(dataset_bytes) / GIB))
+
+
 def digest_timeout_s(dataset_bytes):
     """The scale-aware DEBUG DIGEST socket timeout (design §1.9 mechanics)."""
-    return max(mechanics.digest_timeout_floor_s,
-               mechanics.digest_timeout_s_per_gib
-               * (float(dataset_bytes) / GIB))
+    return _size_scaled_timeout_s(mechanics.digest_timeout_s_per_gib,
+                                  mechanics.digest_timeout_floor_s,
+                                  dataset_bytes)
+
+
+def check_rdb_timeout_s(dataset_bytes):
+    """valkey-check-rdb reads the whole dump, so its wait is scale-aware."""
+    return _size_scaled_timeout_s(mechanics.check_rdb_timeout_s_per_gib,
+                                  mechanics.check_rdb_timeout_floor_s,
+                                  dataset_bytes)
+
+
+def valkey_load_timeout_s(dataset_bytes):
+    """A verifying Valkey loads the whole dump, so its wait is scale-aware."""
+    return _size_scaled_timeout_s(mechanics.valkey_load_timeout_s_per_gib,
+                                  mechanics.valkey_load_timeout_floor_s,
+                                  dataset_bytes)
 
 
 def _renameat2_noreplace(source, target):
@@ -207,7 +227,9 @@ def _read_document(reader):
 class RespClient:
     """Small RESP client that can return the verbatim reply bytes."""
 
-    def __init__(self, host, port, timeout=5.0):
+    def __init__(self, host, port, timeout=None):
+        if timeout is None:
+            timeout = mechanics.socket_timeout_s
         self.sock = socket.create_connection((host, int(port)), timeout=timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.reader = self.sock.makefile("rb")
@@ -319,7 +341,9 @@ class EngineSession:
             log_path=self.rep_dir / "engine.log")
         return self.child
 
-    def _connect(self, timeout=2.0):
+    def _connect(self, timeout=None):
+        if timeout is None:
+            timeout = mechanics.connect_window_s
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
@@ -336,7 +360,7 @@ class EngineSession:
 
     def connect(self):
         if self.client is None:
-            self.client = self._connect(timeout=5.0)
+            self.client = self._connect()
         return self.client
 
     def _read_info(self, sections, path=None):
@@ -398,7 +422,7 @@ class EngineSession:
 
     def capture_config_get(self, path, extra_keys=()):
         """Pin the verbatim CONFIG GET reply (RESP bytes) plus its sha."""
-        keys = tuple(dict.fromkeys(SHIPPED_DEFAULT_KEYS + tuple(extra_keys)))
+        keys = tuple(dict.fromkeys(PINNED_CONFIG_KEYS + tuple(extra_keys)))
         raw, value = self.connect().cmd_raw("CONFIG", "GET", *keys)
         if isinstance(value, dataset.Err):
             raise EngineError(f"CONFIG GET failed: {value!r}")
@@ -406,11 +430,9 @@ class EngineSession:
         return {"path": str(path), "sha256": sha256_bytes(raw),
                 "values": _pairs(value)}
 
-    def hooks_present(self):
-        value = self.connect().cmd("CONFIG", "GET", HOOKS_KEY)
-        if isinstance(value, dataset.Err):
-            raise EngineError(f"CONFIG GET {HOOKS_KEY} failed: {value!r}")
-        return bool(value)
+    def hooks_present(self, values):
+        """Derive hooks_present from the pinned CONFIG GET pairs (design)."""
+        return HOOKS_KEY in values
 
     # -- step 5 --------------------------------------------------------
     def verify_load(self, manifest, *, expected_config, expected_valkey_config,
@@ -434,15 +456,15 @@ class EngineSession:
                 f"process_id {pid} != spawned pid {self.child.pid}")
         if fields.get("loading") not in (None, "0"):
             raise EngineError(f"still loading: loading={fields.get('loading')}")
-        hooks = self.hooks_present()
-        if self.gate_mode and hooks:
-            raise EngineError("hooks_present is true in gate mode")
         extra = tuple((expected_config or {}).keys())
         extra += tuple((expected_valkey_config or {}).keys())
         config = self.capture_config_get(
             self.rep_dir / "config_get.resp", extra)
+        hooks = self.hooks_present(config["values"])
         self.verify_config(config["values"], expected_config,
                            expected_valkey_config)
+        if self.gate_mode and hooks:
+            raise EngineError("hooks_present is true in gate mode")
 
         expected = (expected_dbsize if expected_dbsize is not None
                     else manifest.get("dbsize", manifest.get("key_count")))
@@ -477,8 +499,14 @@ class EngineSession:
         return {"dbsize": dbsize, "hooks_present": hooks,
                 "config": config, "encoding": encoding,
                 "pid": int(pid)}
-    def verify_config(self, values, expected_config=None,
-                      expected_valkey_config=None):
+    def verify_config(self, values, expected_config, expected_valkey_config):
+        if not expected_config:
+            raise EngineError(
+                "verify_config needs a non-empty expected_config; the "
+                "shipped-default checks cannot be skipped")
+        if not expected_valkey_config:
+            raise EngineError(
+                "verify_config needs a non-empty expected_valkey_config")
         required = {"save": "", "appendonly": "no", "dbfilename": DUMP_NAME,
                     "dir": str(self.rep_dir),
                     "enable-debug-command": "local"}
@@ -487,13 +515,12 @@ class EngineSession:
                 raise EngineError(
                     f"CONFIG GET {key} = {values.get(key)!r}, want {want!r}")
         if self.engine == "valkey":
-            if expected_valkey_config:
-                for key, want in expected_valkey_config.items():
-                    if values.get(key) != str(want):
-                        raise EngineError(
-                            f"CONFIG GET {key} = {values.get(key)!r}, "
-                            f"want {want!r}")
-        elif expected_config:
+            for key, want in expected_valkey_config.items():
+                if values.get(key) != str(want):
+                    raise EngineError(
+                        f"CONFIG GET {key} = {values.get(key)!r}, "
+                        f"want {want!r}")
+        else:
             for key, want in expected_config.items():
                 if values.get(key) != str(want):
                     raise EngineError(
@@ -604,9 +631,10 @@ class EngineSession:
     def check_rdb(self, path):
         if self.check_rdb_bin is None:
             raise EngineError("no valkey-check-rdb binary")
+        timeout = check_rdb_timeout_s(Path(path).stat().st_size)
         proc = subprocess.run([str(self.check_rdb_bin), str(path)],
                               stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, timeout=600)
+                              stderr=subprocess.STDOUT, timeout=timeout)
         result = {"rc": proc.returncode,
                   "tail": proc.stdout[-4000:].decode(errors="replace")}
         if proc.returncode != 0:
@@ -624,8 +652,7 @@ class EngineSession:
 
     # -- step 23 -------------------------------------------------------
     def verify_dump_with_valkey(self, dump, expected_dbsize, *,
-                                dataset_bytes=None, port=None, digest=False,
-                                timeout=180.0):
+                                dataset_bytes=None, port=None, digest=False):
         """Load the dump in a fresh Valkey and check DBSIZE (and digest).
 
         Its `loading:0` INFO poll is not pinned: only `DBSIZE`/`DEBUG DIGEST`
@@ -636,6 +663,7 @@ class EngineSession:
         dump = Path(dump).resolve()
         port = int(port) if port is not None else dataset.free_port()
         log_path = dump.with_name(dump.name + ".valkey.log")
+        timeout = valkey_load_timeout_s(dump.stat().st_size)
         child = self.supervisor.spawn(
             "valkey_verify",
             valkey_verify_argv(self.valkey_bin, dump.parent, dump.name, port),
@@ -648,7 +676,8 @@ class EngineSession:
                     raise EngineError(
                         f"verifying Valkey exited rc={child.proc.returncode}")
                 try:
-                    client = RespClient("127.0.0.1", port, timeout=2.0)
+                    client = RespClient("127.0.0.1", port,
+                                        timeout=mechanics.connect_window_s)
                     break
                 except OSError:
                     time.sleep(0.02)
@@ -683,7 +712,7 @@ class EngineSession:
             if signalled["result"] not in ("signalled", "gone"):
                 raise EngineError(
                     f"verifying Valkey could not be signalled: {signalled}")
-            rc = child.wait(timeout=30.0)
+            rc = child.wait(timeout=mechanics.valkey_stop_timeout_s)
             if rc != 0:
                 raise EngineError(f"verifying Valkey exited rc={rc}")
             return {"rc": 0, "dbsize": dbsize, "digest": digest_value,
@@ -701,13 +730,16 @@ class EngineSession:
         return sha256_file(target)
 
     # -- step 22 -------------------------------------------------------
-    def shutdown(self, timeout=60.0):
+    def shutdown(self, timeout=None):
         """Stop the engine exactly as design §2.2 step 22 says.
 
         SIGTERM through `Child.signal` (identity re-checked), wait, then
         SIGKILL on timeout.  Both engines handle SIGTERM, so there is no
-        command-based stop path.
+        command-based stop path.  The wait budget is
+        `mechanics.engine_stop_timeout_s` unless a caller overrides it.
         """
+        if timeout is None:
+            timeout = mechanics.engine_stop_timeout_s
         if self.child is None:
             raise EngineError("shutdown before spawn")
         stop_ns = time.monotonic_ns()

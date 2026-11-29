@@ -6897,26 +6897,96 @@ def test_r8_config_get_pins_the_verbatim_reply():
     assert got["values"] == {"save": ""}
     assert stub.calls[-1][:2] == ("CONFIG", "GET")
     for key in ("save", "appendonly", "io-threads", "dir", "dbfilename",
-                "enable-debug-command"):
+                "enable-debug-command", engine.HOOKS_KEY):
         assert key in stub.calls[-1]
+
+
+def test_r8_hooks_present_derives_from_the_pinned_config_get():
+    directory = scratch_dir("r8-hooks-pinned")
+    raw = b"*4\r\n$4\r\nsave\r\n$0\r\n\r\n"
+    values = [b"save", b"", engine.HOOKS_KEY.encode(), b"0"]
+    stub = _R8Client(cmd_raw=lambda *args: (raw, values))
+    session = _r8_session(directory)
+    session.connect = lambda: stub
+    got = session.capture_config_get(directory / "config_get.resp")
+    assert engine.HOOKS_KEY in stub.calls[-1]
+    assert engine.HOOKS_KEY in got["values"]
+    # hooks_present is a pure read of the pinned pairs, not a new socket GET.
+    session.connect = lambda: (_ for _ in ()).throw(
+        AssertionError("hooks_present opened an unpinned CONFIG GET"))
+    assert session.hooks_present(got["values"]) is True
+    assert session.hooks_present({"save": ""}) is False
+
+
+def test_r8_engine_source_has_no_numeric_timeout_literals():
+    source = Path(engine.__file__).read_text()
+    assert not re.search(r"timeout\s*=\s*\d", source), (
+        "a bare timeout= literal is left in adr10_engine")
+    assert not re.search(r"\.settimeout\s*\(\s*[0-9]", source), (
+        "a bare settimeout() argument is left in adr10_engine")
+    assert not re.search(r"\.wait\s*\(\s*[0-9]", source), (
+        "a bare wait() argument is left in adr10_engine")
+
+
+def test_r8_check_rdb_and_valkey_load_timeouts_scale():
+    assert (mechanics.check_rdb_timeout_s_per_gib,
+            mechanics.check_rdb_timeout_floor_s) == (600, 60)
+    assert (mechanics.valkey_load_timeout_s_per_gib,
+            mechanics.valkey_load_timeout_floor_s) == (600, 60)
+    for scale in (engine.check_rdb_timeout_s, engine.valkey_load_timeout_s,
+                  engine.digest_timeout_s):
+        assert scale(0) == 60
+        assert scale(engine.GIB) == 600
+        assert scale(2 * engine.GIB) == 1200
 
 
 def test_r8_verify_config_checks_the_frozen_values():
     session = _r8_session(scratch_dir("r8-config-verify"))
+    shipped = {"snapshot-slice-us": "20", "snapshot-min-duty-pct": "5",
+               "snapshot-pump-cap-us": "500", "snapshot-pump-max-us": "1500"}
+    valkey_expected = {"io-threads": "1", "save": ""}
     good = {"save": "", "appendonly": "no", "dbfilename": "dump.rdb",
-            "dir": str(session.rep_dir), "enable-debug-command": "local"}
-    session.verify_config(good)
+            "dir": str(session.rep_dir), "enable-debug-command": "local",
+            **shipped}
+    session.verify_config(good, shipped, valkey_expected)
     for key, value in (("save", "x"), ("appendonly", "yes"),
                        ("dbfilename", "other.rdb"), ("dir", "/elsewhere"),
-                       ("enable-debug-command", "no")):
+                       ("enable-debug-command", "no"),
+                       ("snapshot-slice-us", "21")):
         bad = dict(good)
         bad[key] = value
         try:
-            session.verify_config(bad)
+            session.verify_config(bad, shipped, valkey_expected)
         except engine.EngineError:
             pass
         else:
             raise AssertionError(f"bad CONFIG {key}={value!r} accepted")
+
+
+def test_r8_verify_config_refuses_empty_expected_dicts():
+    session = _r8_session(scratch_dir("r8-config-empty"))
+    shipped = {"snapshot-slice-us": "20", "snapshot-min-duty-pct": "5",
+               "snapshot-pump-cap-us": "500", "snapshot-pump-max-us": "1500"}
+    valkey_expected = {"io-threads": "1", "save": ""}
+    good = {"save": "", "appendonly": "no", "dbfilename": "dump.rdb",
+            "dir": str(session.rep_dir), "enable-debug-command": "local",
+            **shipped}
+    for empty in ({}, None):
+        for expected in ((empty, valkey_expected),
+                         (shipped, empty)):
+            try:
+                session.verify_config(good, *expected)
+            except engine.EngineError:
+                pass
+            else:
+                raise AssertionError(
+                    f"empty expected dict {expected!r} was skipped")
+    try:
+        session.verify_config(good)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("a missing expected dict was accepted")
 
 
 def test_r8_shutdown_classifies_timeout_and_clean_exit():
