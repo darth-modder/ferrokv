@@ -181,7 +181,10 @@ pub(super) fn run() -> io::Result<()> {
     let mut hash_max_listpack_value: Option<i64> = None;
     // `--save "900 1 ..."` / `--save ""` (config.c:setConfigSaveOption).
     let mut save_points: Option<Vec<u8>> = None;
-    let mut it = std::env::args().skip(1);
+    // `--shutdown-on-sigint` / `--shutdown-on-sigterm` (config.c:standardConfig).
+    let mut shutdown_on_sigint: Option<Vec<u8>> = None;
+    let mut shutdown_on_sigterm: Option<Vec<u8>> = None;
+    let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--bind" => {
@@ -402,6 +405,30 @@ pub(super) fn run() -> io::Result<()> {
                         .to_vec(),
                 );
             }
+            // The MULTI_ARG_CONFIG startup grammar: `--shutdown-on-sigterm
+            // "nosave now"` and the word-separated
+            // `--shutdown-on-sigterm nosave now` both work (config.c:
+            // loadServerConfigFromString's MULTI_ARG_CONFIG branch).
+            "--shutdown-on-sigint" | "--shutdown-on-sigterm" => {
+                let mut value = it.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("{a} needs a value"))
+                })?;
+                while let Some(next) = it.peek() {
+                    if next.starts_with("--") {
+                        break;
+                    }
+                    value.push(' ');
+                    value.push_str(next);
+                    it.next();
+                }
+                let canonical = super::config::canonical_shutdown_flags(value.as_bytes())
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+                if a == "--shutdown-on-sigint" {
+                    shutdown_on_sigint = Some(canonical);
+                } else {
+                    shutdown_on_sigterm = Some(canonical);
+                }
+            }
             _ => {}
         }
     }
@@ -423,6 +450,12 @@ pub(super) fn run() -> io::Result<()> {
         .insert(b"dbfilename".to_vec(), dbfilename.into_bytes());
     if let Some(value) = save_points {
         server.config.insert(b"save".to_vec(), value);
+    }
+    if let Some(value) = shutdown_on_sigint {
+        server.config.insert(b"shutdown-on-sigint".to_vec(), value);
+    }
+    if let Some(value) = shutdown_on_sigterm {
+        server.config.insert(b"shutdown-on-sigterm".to_vec(), value);
     }
     server.snapshot_slice_us = snapshot_slice_us;
     server.config.insert(
@@ -512,7 +545,11 @@ pub(super) fn run() -> io::Result<()> {
         if platform::signals::pending() != 0 {
             let sig = platform::signals::pending();
             let immediate = platform::signals::immediate_exit_requested();
-            std::process::exit(server.shutdown_on_signal(sig, immediate));
+            // `None` means a failed final save cancelled the shutdown
+            // (server.c:finishShutdown's `error:` path): keep serving.
+            if let Some(code) = server.shutdown_on_signal(sig, immediate) {
+                std::process::exit(code);
+            }
         }
         let mut poll_timeout = if server.snapshot_steps_inline() {
             Duration::ZERO

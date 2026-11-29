@@ -192,6 +192,7 @@ impl Server {
             fixture_types: HashMap::new(),
             aof: None,
             loading: false,
+            signal_during_load: false,
             snapshot: None,
             #[cfg(test)]
             snapshot_last_run_counters: None,
@@ -618,13 +619,18 @@ impl Server {
     /// server.c:serverCron calls `prepareForShutdown` from the cron context
     /// for exactly this reason: the handler itself only sets `shutdown_asap`.
     // port of valkey-9.1.2 server.c:prepareForShutdown
-    pub(super) fn shutdown_on_signal(&mut self, sig: i32, immediate: bool) -> i32 {
+    pub(super) fn shutdown_on_signal(&mut self, sig: i32, immediate: bool) -> Option<i32> {
         let name = if sig == platform::signals::SIGINT {
             "SIGINT"
         } else {
             "SIGTERM"
         };
-        if self.loading {
+        // server.c:prepareForShutdown forces NOSAVE when the server is loading;
+        // the loading is synchronous here, so the signal may have arrived
+        // before the load finished and be consumed just after it.
+        let during_load = self.loading || self.signal_during_load;
+        self.signal_during_load = false;
+        if during_load {
             self.log_warning("Received shutdown signal during loading, scheduling shutdown.");
         } else {
             self.log_warning(&format!("Received {name} scheduling shutdown..."));
@@ -636,10 +642,10 @@ impl Server {
             self.log_warning("You insist... exiting now.");
             self.abort_snapshot_for_shutdown();
             self.finish_shutdown();
-            return 1;
+            return Some(1);
         }
         platform::signals::begin_shutdown();
-        let flags = self.signal_shutdown_flags(sig);
+        let flags = self.signal_shutdown_flags(sig, during_load);
         self.log_notice("User requested shutdown...");
         if self.snapshot_active() {
             self.log_warning("There is a child saving an .rdb. Killing it!");
@@ -655,28 +661,54 @@ impl Server {
                     self.log_warning("You insist... exiting now.");
                     self.abort_snapshot_for_shutdown();
                     self.finish_shutdown();
-                    return 1;
+                    return Some(1);
                 }
                 if !force {
+                    // server.c:finishShutdown's `error:` path: log, cancel the
+                    // shutdown and keep serving. Nothing irreversible (AOF
+                    // shutdown, lazyfree drain) may have run before the save.
                     self.log_warning("Error trying to save the DB, can't exit.");
                     self.log_warning(
                         "Errors trying to shut down the server. Check the logs for more information.",
                     );
-                    self.abort_snapshot_for_shutdown();
-                    self.finish_shutdown();
-                    return 1;
+                    self.cancel_signal_shutdown();
+                    return None;
                 }
                 self.log_warning("Error trying to save the DB. Exit anyway.");
+            } else if platform::signals::immediate_exit_requested() {
+                // A second SIGINT that lands after the save completed but
+                // before process::exit must still be exit 1 (Valkey exits
+                // from the handler).
+                self.log_warning("You insist... exiting now.");
+                self.abort_snapshot_for_shutdown();
+                self.finish_shutdown();
+                return Some(1);
             }
         }
-        self.log_notice("FerroKV is now ready to exit, bye bye...");
+        self.log_warning("FerroKV is now ready to exit, bye bye...");
         self.finish_shutdown();
-        0
+        // Re-check after the final cleanup: the window between save_rdb
+        // returning Ok and process::exit is the racy one the review called out.
+        if platform::signals::immediate_exit_requested() {
+            self.log_warning("You insist... exiting now.");
+            return Some(1);
+        }
+        Some(0)
     }
 
-    /// `shutdown-on-sigint`/`shutdown-on-sigterm` for `sig`; while loading,
-    /// force `SHUTDOWN_NOSAVE` (server.c:prepareForShutdown).
-    fn signal_shutdown_flags(&self, sig: i32) -> i32 {
+    /// Cancel a shutdown whose final save failed
+    /// (valkey-9.1.2 server.c:cancelShutdown): clear the signal latch and keep
+    /// serving. The active snapshot was already killed before the save, exactly
+    /// as Valkey's `finishShutdown` kills the RDB child before `rdbSave`.
+    fn cancel_signal_shutdown(&mut self) {
+        self.signal_during_load = false;
+        platform::signals::clear();
+    }
+
+    /// `shutdown-on-sigint`/`shutdown-on-sigterm` for `sig`; while loading (or
+    /// if the signal arrived during the load), force `SHUTDOWN_NOSAVE`
+    /// (server.c:prepareForShutdown).
+    fn signal_shutdown_flags(&self, sig: i32, during_load: bool) -> i32 {
         let name: &[u8] = if sig == platform::signals::SIGINT {
             b"shutdown-on-sigint"
         } else {
@@ -688,7 +720,7 @@ impl Server {
             .map_or(config::SHUTDOWN_NOFLAGS, |value| {
                 config::shutdown_flags(value)
             });
-        if self.loading {
+        if during_load {
             flags = (flags & !config::SHUTDOWN_SAVE) | config::SHUTDOWN_NOSAVE;
         }
         flags

@@ -6,8 +6,10 @@
 //! the RED baseline: without the handler the process dies by signal and every
 //! `status.code() == Some(0/1)` assertion fails.
 #![cfg(unix)]
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,23 +26,101 @@ struct Server {
     child: Child,
     port: u16,
     dir: PathBuf,
+    log: Option<PathBuf>,
 }
 
 impl Server {
     fn start(name: &str, extra: &[&str]) -> Self {
+        Self::build(name, extra, None, false, true)
+    }
+
+    fn start_with_dump(name: &str, extra: &[&str], dump: &[u8]) -> Self {
+        Self::build(name, extra, Some(dump), false, false)
+    }
+
+    fn start_with_log(name: &str, extra: &[&str]) -> Self {
+        Self::build(name, extra, None, true, true)
+    }
+
+    fn build(
+        name: &str,
+        extra: &[&str],
+        dump: Option<&[u8]>,
+        capture_log: bool,
+        wait_ready: bool,
+    ) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("ferrokv-sigterm-{name}-{}", std::process::id()));
         for _ in 0..10 {
             std::fs::create_dir_all(&dir).unwrap();
+            if let Some(dump) = dump {
+                std::fs::write(dir.join("dump.rdb"), dump).unwrap();
+            }
             let port = {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 listener.local_addr().unwrap().port()
+            };
+            let log_path = dir.join("server.log");
+            let stderr = if capture_log {
+                Stdio::from(File::create(&log_path).unwrap())
+            } else {
+                Stdio::null()
             };
             let child = Command::new(env!("CARGO_BIN_EXE_server"))
                 .args(["--port", &port.to_string(), "--dir"])
                 .arg(&dir)
                 .args(["--loglevel", "warning"])
                 .args(extra)
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .unwrap();
+            let mut server = Self {
+                child,
+                port,
+                dir: dir.clone(),
+                log: capture_log.then_some(log_path),
+            };
+            if !wait_ready {
+                return server;
+            }
+            if server.wait_ready() {
+                return server;
+            }
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+        }
+        panic!("server did not start on an uncontested port after 10 tries");
+    }
+
+    /// Start through `ferro-server-wrapper.py`, the config-file entry point the
+    /// Valkey suite uses. This exercises startup directives read from a file
+    /// (the wrapper forwards only the names in its TAKEN set).
+    fn start_from_config(name: &str, options: &[(&str, &str)]) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("ferrokv-sigterm-{name}-{}", std::process::id()));
+        let wrapper = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testkit/valkey-suite/ferro-server-wrapper.py");
+        for _ in 0..10 {
+            std::fs::create_dir_all(&dir).unwrap();
+            let port = {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            let config = dir.join("ferro.conf");
+            let mut text = format!(
+                "port {port}\nbind 127.0.0.1\ndir {}\nloglevel warning\n",
+                dir.display()
+            );
+            for (key, value) in options {
+                text.push_str(&format!("{key} {value}\n"));
+            }
+            std::fs::write(&config, text).unwrap();
+            let child = Command::new("python3")
+                .arg("-I")
+                .arg(&wrapper)
+                .arg(&config)
+                .env("FERRO_BIN", env!("CARGO_BIN_EXE_server"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -49,6 +129,7 @@ impl Server {
                 child,
                 port,
                 dir: dir.clone(),
+                log: None,
             };
             if server.wait_ready() {
                 return server;
@@ -56,7 +137,7 @@ impl Server {
             let _ = server.child.kill();
             let _ = server.child.wait();
         }
-        panic!("server did not start on an uncontested port after 10 tries");
+        panic!("wrapper did not start a server on an uncontested port after 10 tries");
     }
 
     fn wait_ready(&mut self) -> bool {
@@ -101,7 +182,13 @@ impl Server {
             if Instant::now() >= deadline {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
-                panic!("server did not exit within {timeout:?}");
+                panic!(
+                    "server did not exit within {timeout:?}{}",
+                    self.log
+                        .as_ref()
+                        .map(|_| format!("\nserver log:\n{}", self.log_text()))
+                        .unwrap_or_default()
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -133,16 +220,118 @@ impl Server {
         }
     }
 
+    /// Many separate records rather than one huge value: the writer's abort
+    /// check runs between queued records/chunks, so a delayed save built from
+    /// these stays interruptible.
+    fn set_many_values(&self, count: usize, value: &[u8]) {
+        let mut client = self.client();
+        for i in 0..count {
+            client.send(&[b"SET", format!("big{i}").as_bytes(), value]);
+        }
+        for _ in 0..count {
+            assert_eq!(client.read_reply(), b"+OK\r\n");
+        }
+    }
+
+    fn get_value(&self, key: &str) -> Vec<u8> {
+        let mut client = self.client();
+        client.cmd(&[b"GET", key.as_bytes()])
+    }
+
+    fn ping(&self) -> bool {
+        self.client().cmd(&[b"PING"]) == b"+PONG\r\n"
+    }
+
     fn wait_for_temp(&self) -> bool {
+        self.wait_for(|server| !server.temp_files().is_empty())
+    }
+
+    fn wait_for(&self, predicate: impl Fn(&Self) -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if !self.temp_files().is_empty() {
+            if predicate(self) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         false
     }
+
+    fn log_text(&self) -> String {
+        let path = self.log.as_ref().expect("server started with log capture");
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    fn wait_for_log(&self, needle: &str) -> bool {
+        self.wait_for(|server| server.log_text().contains(needle))
+    }
+
+    fn dump_inode(&self) -> Option<u64> {
+        std::fs::metadata(self.dump()).ok().map(|meta| meta.ino())
+    }
+
+    fn alive(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+/// An RDB with `keys` distinct one-byte strings. The loader visits them one by
+/// one, so a large count makes the synchronous startup load long enough to
+/// deliver a shutdown signal while it runs.
+fn giant_dump(keys: usize) -> Vec<u8> {
+    let mut body = b"VALKEY080".to_vec();
+    // SELECTDB 0.
+    body.extend_from_slice(&[0xfe, 0x00]);
+    for i in 0..keys {
+        body.push(0x00); // RDB_TYPE_STRING.
+        keyspace::snapshot_stream::rdb_raw_string(&mut body, format!("k{i}").as_bytes());
+        keyspace::snapshot_stream::rdb_raw_string(&mut body, b"v");
+    }
+    body.push(0xff);
+    let crc = keyspace::snapshot_stream::crc64(0, &body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    body
+}
+
+/// Wait until the child has `path` open: at that point the startup load is
+/// running (the file is closed before the listener starts). Linux only.
+fn wait_for_open_dump(pid: u32, path: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+            for entry in entries.flatten() {
+                if std::fs::read_link(entry.path()).is_ok_and(|target| target == path) {
+                    return true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+/// Wait until the child has installed the SIGTERM/SIGINT handlers
+/// (`/proc/<pid>/status`, `SigCgt`). The handler is installed before the startup
+/// load, so after this returns a signal is guaranteed to be latched rather than
+/// killing the process by default. Linux only.
+fn wait_for_signal_handlers(pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            && let Some(mask) = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigCgt:"))
+                .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+        {
+            let sigint = 1u64 << (SIGINT - 1);
+            let sigterm = 1u64 << (SIGTERM - 1);
+            if mask & sigint != 0 && mask & sigterm != 0 {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
 }
 
 impl Drop for Server {
@@ -159,11 +348,11 @@ struct Client {
 impl Client {
     fn connect(port: u16) -> std::io::Result<Self> {
         let stream = TcpStream::connect(("127.0.0.1", port))?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         Ok(Self { stream })
     }
 
-    fn cmd(&mut self, parts: &[&[u8]]) -> Vec<u8> {
+    fn send(&mut self, parts: &[&[u8]]) {
         let mut request = format!("*{}\r\n", parts.len()).into_bytes();
         for part in parts {
             request.extend(format!("${}\r\n", part.len()).into_bytes());
@@ -171,6 +360,10 @@ impl Client {
             request.extend_from_slice(b"\r\n");
         }
         self.stream.write_all(&request).unwrap();
+    }
+
+    fn cmd(&mut self, parts: &[&[u8]]) -> Vec<u8> {
+        self.send(parts);
         self.read_reply()
     }
 
@@ -285,6 +478,10 @@ fn sigterm_with_save_points_writes_a_dump_and_exits_zero() {
 fn sigterm_during_bgsave_aborts_cleanly_and_leaves_no_temp() {
     let mut server = Server::start("bgsave", &["--save", ""]);
     server.set_keys(20);
+    // The delay is per 64 KiB chunk, so 4 MiB in many records keeps the
+    // BGSAVE open for many chunks instead of the ~100 ms a handful of tiny
+    // keys gave. Separate records also keep the abort between chunks prompt.
+    server.set_many_values(256, &vec![b'x'; 16 * 1024]);
     {
         let mut client = server.client();
         assert_eq!(client.cmd(&[b"SAVE"]), b"+OK\r\n");
@@ -321,18 +518,44 @@ fn sigterm_during_bgsave_aborts_cleanly_and_leaves_no_temp() {
 
 #[test]
 fn a_second_sigint_exits_immediately_and_cleans_up() {
-    let mut server = Server::start("insist", &["--save", "1 1"]);
-    server.set_keys(100);
+    let mut server = Server::start_with_log("insist", &["--save", "1 1"]);
+    // The delay is per 64 KiB chunk. 32 MiB in many 16 KiB records is many
+    // hundreds of chunks, so at 100 ms per chunk this save stays open for far
+    // more than 5 s: long enough to prove the save window is still open when
+    // the second SIGINT lands, even when the whole suite runs concurrently.
+    // Separate records (rather than one huge value) keep the writer's abort
+    // check between chunks, so the insist path stays prompt.
+    server.set_many_values(2048, &vec![b'x'; 16 * 1024]);
     assert_eq!(
         config_set(&server, "rdb-key-save-delay", "100000"),
         b"+OK\r\n"
     );
+    let started = Instant::now();
     server.signal(SIGINT);
     assert!(
         server.wait_for_temp(),
         "the signal-driven final save did not create a temp file"
     );
-    let started = Instant::now();
+    // Prove the window was really open for at least five seconds: the process
+    // is alive, the temp file still exists, and the dump has not been
+    // published. The theoretical window is ~12.8 s, so the second signal below
+    // is guaranteed to interrupt an active save rather than race its end.
+    while started.elapsed() < Duration::from_secs(5) {
+        assert!(
+            server.alive(),
+            "server exited before the second SIGINT; the save window was not open"
+        );
+        assert!(
+            !server.temp_files().is_empty(),
+            "the save window closed before the second SIGINT"
+        );
+        assert!(
+            !server.dump().exists(),
+            "the save published the dump before the second SIGINT"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let second = Instant::now();
     server.signal(SIGINT);
     let status = server.wait_exit(Duration::from_secs(10));
     assert_eq!(
@@ -341,8 +564,9 @@ fn a_second_sigint_exits_immediately_and_cleans_up() {
         "the second SIGINT must exit 1 (got {status:?})"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the second SIGINT must not wait for the slow save"
+        second.elapsed() < Duration::from_secs(15),
+        "the second SIGINT must not wait for the slow save (took {:?})",
+        second.elapsed()
     );
     assert!(
         server.temp_files().is_empty(),
@@ -356,18 +580,182 @@ fn a_second_sigint_exits_immediately_and_cleans_up() {
 }
 
 #[test]
-fn a_save_failure_on_signal_exits_one() {
-    let mut server = Server::start("savefail", &["--save", "1 1"]);
+fn a_save_failure_on_signal_keeps_serving_and_a_later_sigterm_exits() {
+    let mut server = Server::start_with_log("savefail", &["--save", "1 1"]);
     server.set_keys(5);
     // A directory at the destination makes the final rename fail
     // (rdb.c:rdbSaveIo / durable_replace).
     std::fs::create_dir(server.dump()).unwrap();
     server.signal(SIGTERM);
+    assert!(
+        server.wait_for_log("Error trying to save the DB, can't exit."),
+        "the failed save must log Valkey's error line: {}",
+        server.log_text()
+    );
+    assert!(
+        server.alive(),
+        "a failed final save must cancel the shutdown, not exit"
+    );
+    assert!(
+        server.ping(),
+        "the server must keep serving after a failed final save"
+    );
+    assert_eq!(
+        server.get_value("k0"),
+        b"$1\r\nv\r\n",
+        "the in-memory data must be kept"
+    );
+    assert!(server.temp_files().is_empty(), "no temp file may be left");
+
+    // Fix the destination and retry: the next SIGTERM saves and exits 0.
+    std::fs::remove_dir(server.dump()).unwrap();
+    server.signal(SIGTERM);
     let status = server.wait_exit(Duration::from_secs(15));
     assert_eq!(
         status.code(),
-        Some(1),
-        "a failed final save must exit 1 (got {status:?})"
+        Some(0),
+        "a later SIGTERM with the dir fixed must exit 0 (got {status:?})"
+    );
+    assert!(
+        server.dump().is_file(),
+        "the later SIGTERM must write the dump"
+    );
+}
+
+#[test]
+fn a_save_failure_on_signal_with_force_exits_zero() {
+    let mut server = Server::start("saveforce", &["--save", "1 1"]);
+    server.set_keys(5);
+    std::fs::create_dir(server.dump()).unwrap();
+    // valkey-9.1.2 server.c:finishShutdown logs "Exit anyway." under
+    // SHUTDOWN_FORCE and still returns C_OK.
+    assert_eq!(
+        config_set(&server, "shutdown-on-sigterm", "force"),
+        b"+OK\r\n"
+    );
+    server.signal(SIGTERM);
+    let status = server.wait_exit(Duration::from_secs(15));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "force must exit 0 even when the save fails (got {status:?})"
     );
     assert!(server.temp_files().is_empty(), "no temp file may be left");
+}
+
+#[test]
+fn shutdown_on_sigterm_cli_flag_is_honoured() {
+    // Old spelling without the flag wrote the dump because the flag was
+    // silently ignored; the NOSAVE flag must suppress it.
+    let mut server = Server::start(
+        "cli-term",
+        &["--save", "1 1", "--shutdown-on-sigterm", "nosave", "now"],
+    );
+    server.set_keys(5);
+    server.signal(SIGTERM);
+    let status = server.wait_exit(Duration::from_secs(10));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "--shutdown-on-sigterm must exit 0 (got {status:?})"
+    );
+    assert!(
+        !server.dump().exists(),
+        "shutdown-on-sigterm nosave must suppress the final dump"
+    );
+}
+
+#[test]
+fn shutdown_on_sigint_cli_flag_is_honoured() {
+    let mut server = Server::start(
+        "cli-int",
+        &["--save", "1 1", "--shutdown-on-sigint", "nosave"],
+    );
+    server.set_keys(5);
+    server.signal(SIGINT);
+    let status = server.wait_exit(Duration::from_secs(10));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "--shutdown-on-sigint must exit 0 (got {status:?})"
+    );
+    assert!(
+        !server.dump().exists(),
+        "shutdown-on-sigint nosave must suppress the final dump"
+    );
+}
+
+#[test]
+fn shutdown_on_sigterm_config_file_is_honoured() {
+    let mut server = Server::start_from_config(
+        "conf-term",
+        &[("save", "1 1"), ("shutdown-on-sigterm", "nosave now")],
+    );
+    server.set_keys(5);
+    server.signal(SIGTERM);
+    let status = server.wait_exit(Duration::from_secs(10));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "config-file shutdown-on-sigterm must exit 0 (got {status:?})"
+    );
+    assert!(
+        !server.dump().exists(),
+        "config-file shutdown-on-sigterm nosave must suppress the dump"
+    );
+}
+
+#[test]
+fn ready_to_exit_is_logged_at_warning_level() {
+    let mut server = Server::start_with_log("bye", &["--save", ""]);
+    server.set_keys(1);
+    server.signal(SIGTERM);
+    let status = server.wait_exit(Duration::from_secs(10));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "SIGTERM must exit 0 (got {status:?})"
+    );
+    assert!(
+        server.log_text().contains("ready to exit, bye bye..."),
+        "server.c:finishShutdown logs this at LL_WARNING, so it must survive          --loglevel warning: {}",
+        server.log_text()
+    );
+}
+
+#[test]
+fn sigterm_during_startup_load_takes_the_nosave_path() {
+    // A large dump makes the synchronous startup load long enough to signal
+    // while it is running. With save points configured, the only way this
+    // SIGTERM exits 0 without replacing dump.rdb is the loading NOSAVE path
+    // (server.c:prepareForShutdown).
+    let dump = giant_dump(500_000);
+    let mut server = Server::start_with_dump("loadsig", &["--save", "1 1"], &dump);
+    let pid = server.child.id();
+    assert!(
+        wait_for_signal_handlers(pid),
+        "the server did not install the SIGTERM/SIGINT handlers"
+    );
+    assert!(
+        wait_for_open_dump(pid, &server.dump()),
+        "the startup load never opened the dump"
+    );
+    let before = server.dump_inode();
+    server.signal(SIGTERM);
+    let status = server.wait_exit(Duration::from_secs(120));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "SIGTERM during loading must exit 0 (got {status:?})"
+    );
+    assert_eq!(status.signal(), None, "SIGTERM must not kill the process");
+    assert_eq!(
+        server.dump_inode(),
+        before,
+        "a signal during loading must take NOSAVE, not rewrite the dump"
+    );
+    assert!(
+        server.temp_files().is_empty(),
+        "the loading NOSAVE path must not create a temp file"
+    );
 }

@@ -87,19 +87,31 @@ citations exist yet, so no row is `yes`.)
   the same divergence as above, extended to the tail. Follow-up: "FLUSHDB/
   SWAPDB survive a save".
 - **`save` points** are parsed with Valkey's grammar and CONFIG SET validation
-  (`config.c:setConfigSaveOption`), but FerroKV still has no periodic save scheduler:
-  the points are honoured only by the signal shutdown path (`prepareForShutdown`).
-  FLUSHALL with save params (`db.c:814-818`) is still not ported.
+  (`config.c:setConfigSaveOption`, including `strtoll` semantics: `+900` and
+  `0900` are valid), but FerroKV still has no periodic save scheduler: the
+  points are honoured only by the signal shutdown path (`prepareForShutdown`).
+  **The default `save` stays `""`** where Valkey 9.1.2 defaults to
+  `3600 1 300 100 60 10000` (`config.c`/`valkey.conf`). Adopting Valkey's
+  default without a scheduler would be half-parity: a default-config SIGTERM
+  therefore does **not** write a dump. **FU-SAVE-SCHEDULER** implements
+  `serverCron` saveparams and adopts the Valkey default together. FLUSHALL with
+  save params (`db.c:814-818`) is still not ported.
 - **Signal shutdown** (`crates/platform/src/signals.rs`, `crates/server/src/commands.rs`
   `shutdown_on_signal`). `SIGTERM`/`SIGINT` set `shutdown_on_sigterm`/
   `shutdown-on-sigint` flags (`default|save|nosave|now|force|safe|failover`, default
   `default`) and the event loop performs `prepareForShutdown` with
-  `SHUTDOWN_NOFLAGS` semantics. A second SIGINT is an immediate exit 1 after the
-  writer is aborted and joined (Valkey calls `_exit(1)` from the handler; FerroKV
-  defers to the next event-loop checkpoint so no temp file or writer thread is left
-  behind). `now`/`safe`/`failover` are accepted and inert because FerroKV has no
-  replicas or cluster mode. Windows console control events (`SetConsoleCtrlHandler`)
-  map Ctrl+C/Ctrl+Break to SIGINT and close/logoff/shutdown to SIGTERM; Windows gives
+  `SHUTDOWN_NOFLAGS` semantics. The flags are settable at startup
+  (`--shutdown-on-sigterm nosave now`, also through the suite wrapper's
+  config-file path) and by CONFIG SET. A second SIGINT is an immediate exit 1
+  after the writer is aborted and joined (Valkey calls `_exit(1)` from the
+  handler; FerroKV defers to the next event-loop checkpoint so no temp file or
+  writer thread is left behind). **A failed final save follows Valkey**: the
+  server logs "Error trying to save the DB, can't exit.", cancels the shutdown
+  and keeps serving; `force` still exits 0. A signal that arrived while the
+  startup load was running takes the `SHUTDOWN_NOSAVE` path. `now`/`safe`/
+  `failover` are accepted and inert because FerroKV has no replicas or cluster
+  mode. Windows console control events (`SetConsoleCtrlHandler`) map
+  Ctrl+C/Ctrl+Break to SIGINT and close/logoff/shutdown to SIGTERM; Windows gives
   a close event roughly five seconds, so a slower final save can be cut short.
 - **Quicklist node and header sizes.** A FerroKV node is 32 bytes and the header 48 (`sz` is 32
   bits), where Valkey's are 40 and 40. `MEMORY USAGE` of a list still reports what

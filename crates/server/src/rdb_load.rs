@@ -496,6 +496,12 @@ impl Server {
         }
         let was_loading = std::mem::replace(&mut self.loading, true);
         let result = self.load_rdb_body(&mut input, options, redis_magic, version);
+        // server.c:serverCron's loading branch: a signal that arrived while
+        // loading shuts down with SHUTDOWN_NOSAVE. The load is synchronous, so
+        // remember it here for the event loop that consumes the latch next.
+        if platform::signals::pending() != 0 {
+            self.signal_during_load = true;
+        }
         self.loading = was_loading;
         result
     }

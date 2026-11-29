@@ -573,6 +573,33 @@ pub(super) fn shutdown_flags(value: &[u8]) -> i32 {
     flags
 }
 
+/// Validate every word of a `shutdown-on-sig*` value and return its canonical
+/// text (config.c:enumConfigSet + `isValidShutdownOnSigFlags`). Used by the
+/// CONFIG SET arm and the `--shutdown-on-sig*` startup flags.
+pub(super) fn canonical_shutdown_flags(value: &[u8]) -> Result<Vec<u8>, String> {
+    let words: Vec<&[u8]> = value
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.is_empty() {
+        return Err(shutdown_flags_error());
+    }
+    let mut flags = SHUTDOWN_NOFLAGS;
+    for word in words {
+        let Some((_, bit)) = SHUTDOWN_ON_SIG_ENUM
+            .iter()
+            .find(|(name, _)| eq(word, name.as_bytes()))
+        else {
+            return Err(shutdown_flags_error());
+        };
+        flags |= bit;
+    }
+    if flags & SHUTDOWN_NOSAVE != 0 && flags & SHUTDOWN_SAVE != 0 {
+        return Err("shutdown options SAVE and NOSAVE can't be used simultaneously".to_string());
+    }
+    Ok(shutdown_flags_text(flags))
+}
+
 fn shutdown_flags_error() -> String {
     format!(
         "argument(s) must be one of the following: {}",
@@ -608,7 +635,9 @@ fn shutdown_flags_text(flags: i32) -> Vec<u8> {
 }
 
 /// Parse `save <seconds> <changes> ...`; `Some([])` is `save ""`
-/// (config.c:setConfigSaveOption).
+/// (config.c:setConfigSaveOption). The numbers follow C `strtoll` semantics
+/// (`config.c` calls it directly): a leading `+` and leading zeroes are
+/// accepted, and only a full-token decimal parse is valid.
 pub(super) fn parse_save_points(value: &[u8]) -> Option<Vec<(i64, i64)>> {
     let words: Vec<&[u8]> = value
         .split(|b| b.is_ascii_whitespace())
@@ -619,14 +648,20 @@ pub(super) fn parse_save_points(value: &[u8]) -> Option<Vec<(i64, i64)>> {
     }
     let mut points = Vec::with_capacity(words.len() / 2);
     for pair in words.chunks(2) {
-        let seconds = string2ll(pair[0])?;
-        let changes = string2ll(pair[1])?;
+        let seconds = strtoll(pair[0])?;
+        let changes = strtoll(pair[1])?;
         if seconds < 1 || changes < 0 {
             return None;
         }
         points.push((seconds, changes));
     }
     Some(points)
+}
+
+/// `strtoll(value, &end, 10)` with the caller-required full-token check
+/// (`*end == '\0'`), as `config.c:setConfigSaveOption` uses it.
+fn strtoll(value: &[u8]) -> Option<i64> {
+    std::str::from_utf8(value).ok()?.parse::<i64>().ok()
 }
 
 /// Canonical `save` text, or an error for an invalid pair list (used by
@@ -698,6 +733,24 @@ impl Server {
 
     // port of valkey-9.1.2 config.c:configSetCommand
     pub(super) fn config_set(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
+        // A MULTI_ARG_CONFIG value is one space-separated argument in the
+        // name/value grammar (`CONFIG SET shutdown-on-sigterm "nosave now"`).
+        // The startup/config-file grammar also accepts the words separately;
+        // accept the same spelling here (`... shutdown-on-sigterm nosave now`)
+        // by folding the trailing words into one value.
+        if a.len() & 1 == 1
+            && a.len() >= 4
+            && lookup(&a[2]).is_some_and(|def| matches!(def.kind, Kind::ShutdownFlags | Kind::Save))
+        {
+            let mut value = Vec::new();
+            for (index, word) in a[3..].iter().enumerate() {
+                if index > 0 {
+                    value.push(b' ');
+                }
+                value.extend_from_slice(word);
+            }
+            return self.config_set(&[a[0].clone(), a[1].clone(), a[2].clone(), value]);
+        }
         if a.len() & 1 == 1 {
             return syntax();
         }
@@ -1041,31 +1094,7 @@ impl Server {
                 .map(keyspace_events_flags_to_string)
                 .ok_or_else(|| "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.".to_string()),
             Kind::Save => canonical_save_points(value).map_err(str::to_string),
-            Kind::ShutdownFlags => {
-                let words: Vec<&[u8]> = value
-                    .split(|b| b.is_ascii_whitespace())
-                    .filter(|word| !word.is_empty())
-                    .collect();
-                if words.is_empty() {
-                    return Err(shutdown_flags_error());
-                }
-                let mut flags = SHUTDOWN_NOFLAGS;
-                for word in words {
-                    let Some((_, bit)) = SHUTDOWN_ON_SIG_ENUM
-                        .iter()
-                        .find(|(name, _)| eq(word, name.as_bytes()))
-                    else {
-                        return Err(shutdown_flags_error());
-                    };
-                    flags |= bit;
-                }
-                if flags & SHUTDOWN_NOSAVE != 0 && flags & SHUTDOWN_SAVE != 0 {
-                    return Err(
-                        "shutdown options SAVE and NOSAVE can't be used simultaneously".to_string(),
-                    );
-                }
-                Ok(shutdown_flags_text(flags))
-            }
+            Kind::ShutdownFlags => canonical_shutdown_flags(value),
         }
     }
 }
@@ -1273,6 +1302,59 @@ mod shutdown_config_tests {
             String::from_utf8_lossy(&reply).contains("Invalid save parameters"),
             "{}",
             String::from_utf8_lossy(&reply)
+        );
+    }
+
+    /// valkey-9.1.2 config.c:setConfigSaveOption parses with C `strtoll`
+    /// (base 10), so a leading `+` and leading zeroes are valid. `string2ll`
+    /// (the strict Redis integer parser) rejected both.
+    #[test]
+    fn save_points_use_strtoll_semantics() {
+        assert_eq!(
+            parse_save_points(b"+900 1 0900 2"),
+            Some(vec![(900, 1), (900, 2)])
+        );
+        assert_eq!(parse_save_points(b"+0 1"), None);
+        assert_eq!(parse_save_points(b"0x10 1"), None);
+        let mut server = Server::new();
+        assert_eq!(set(&mut server, b"save", b"+900 1 0900 2"), b"+OK\r\n");
+        assert_eq!(
+            server.config.get(b"save".as_slice()),
+            Some(&b"900 1 900 2".to_vec())
+        );
+    }
+
+    /// The space-separated MULTI_ARG_CONFIG spelling
+    /// (`CONFIG SET shutdown-on-sigterm nosave now`) as well as the
+    /// space-separated save point list.
+    #[test]
+    fn config_set_accepts_multi_arg_shutdown_flags() {
+        let mut server = Server::new();
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"shutdown-on-sigterm".to_vec(),
+            b"nosave".to_vec(),
+            b"now".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n");
+        assert_eq!(
+            server.config.get(b"shutdown-on-sigterm".as_slice()),
+            Some(&b"nosave now".to_vec())
+        );
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"save".to_vec(),
+            b"900".to_vec(),
+            b"1".to_vec(),
+            b"300".to_vec(),
+            b"10".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n");
+        assert_eq!(
+            server.config.get(b"save".as_slice()),
+            Some(&b"900 1 300 10".to_vec())
         );
     }
 
