@@ -12,6 +12,11 @@ enum Kind {
     Enum(&'static [&'static str]),
     String,
     Notify,
+    /// `save <seconds> <changes> ...` (config.c:setConfigSaveOption).
+    Save,
+    /// `shutdown-on-sigterm` / `shutdown-on-sigint` bit flags
+    /// (config.c:shutdown_on_sig_enum with MULTI_ARG_CONFIG).
+    ShutdownFlags,
 }
 
 struct Def {
@@ -36,6 +41,26 @@ const RDB_COMPRESSION: &[&str] = &["yes", "no"];
 const RDB_CHECKSUM: &[&str] = &["yes"];
 const RDB_VERSION_CHECK: &[&str] = &["strict", "relaxed"];
 const LOG_LEVELS: &[&str] = &["debug", "verbose", "notice", "warning", "nothing"];
+
+// server.h:SHUTDOWN_* and config.c:shutdown_on_sig_enum.
+pub(super) const SHUTDOWN_NOFLAGS: i32 = 0;
+pub(super) const SHUTDOWN_SAVE: i32 = 1 << 0;
+pub(super) const SHUTDOWN_NOSAVE: i32 = 1 << 1;
+pub(super) const SHUTDOWN_NOW: i32 = 1 << 2;
+pub(super) const SHUTDOWN_FORCE: i32 = 1 << 3;
+pub(super) const SHUTDOWN_SAFE: i32 = 1 << 4;
+pub(super) const SHUTDOWN_FAILOVER: i32 = 1 << 5;
+
+/// (name, bit) in `config.c:shutdown_on_sig_enum` order. `default` is 0.
+const SHUTDOWN_ON_SIG_ENUM: &[(&str, i32)] = &[
+    ("default", SHUTDOWN_NOFLAGS),
+    ("save", SHUTDOWN_SAVE),
+    ("nosave", SHUTDOWN_NOSAVE),
+    ("now", SHUTDOWN_NOW),
+    ("force", SHUTDOWN_FORCE),
+    ("safe", SHUTDOWN_SAFE),
+    ("failover", SHUTDOWN_FAILOVER),
+];
 
 // The parameters of the pinned Valkey 9.1.2 `config.c` table (standardConfig static_configs)
 // that this server stores, with their types and bounds.
@@ -62,12 +87,27 @@ const DEFS: &[Def] = &[
         kind: Kind::String,
         immutable: false,
     },
-    // port of valkey-9.1.2 config.c:standardConfig (save): accepted and stored; FerroKV has no
-    // save points, BGSAVE and SAVE are explicit.
+    // port of valkey-9.1.2 config.c:setConfigSaveOption. FerroKV has no
+    // periodic save scheduler yet; the points are honoured by the signal
+    // shutdown path (`prepareForShutdown` semantics) and BGSAVE/SAVE are
+    // explicit.
     Def {
         name: "save",
         alias: None,
-        kind: Kind::String,
+        kind: Kind::Save,
+        immutable: false,
+    },
+    // port of valkey-9.1.2 config.c:standardConfig (shutdown-on-sigint/sigterm)
+    Def {
+        name: "shutdown-on-sigint",
+        alias: None,
+        kind: Kind::ShutdownFlags,
+        immutable: false,
+    },
+    Def {
+        name: "shutdown-on-sigterm",
+        alias: None,
+        kind: Kind::ShutdownFlags,
         immutable: false,
     },
     Def {
@@ -515,6 +555,99 @@ pub(super) fn memtoull(value: &[u8]) -> Option<u64> {
     number.parse::<u64>().ok()?.checked_mul(multiplier)
 }
 
+/// Which shutdown flags a `shutdown-on-sig*` value holds
+/// (config.c:configEnumGetValue with `bitflags`).
+pub(super) fn shutdown_flags(value: &[u8]) -> i32 {
+    let mut flags = SHUTDOWN_NOFLAGS;
+    for word in value.split(|b| b.is_ascii_whitespace()) {
+        if word.is_empty() {
+            continue;
+        }
+        if let Some((_, bit)) = SHUTDOWN_ON_SIG_ENUM
+            .iter()
+            .find(|(name, _)| eq(word, name.as_bytes()))
+        {
+            flags |= bit;
+        }
+    }
+    flags
+}
+
+fn shutdown_flags_error() -> String {
+    format!(
+        "argument(s) must be one of the following: {}",
+        SHUTDOWN_ON_SIG_ENUM
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Canonical text for a shutdown flag set (config.c:configEnumGetName): the
+/// enum table order, `default` for 0 (config.c:shutdown_on_sig_enum).
+fn shutdown_flags_text(flags: i32) -> Vec<u8> {
+    if flags == SHUTDOWN_NOFLAGS {
+        return b"default".to_vec();
+    }
+    let mut names = Vec::new();
+    let mut unmatched = flags;
+    for (name, bit) in SHUTDOWN_ON_SIG_ENUM {
+        if *bit != 0 && *bit == (unmatched & *bit) {
+            if !names.is_empty() {
+                names.push(b' ');
+            }
+            names.extend_from_slice(name.as_bytes());
+            unmatched &= !*bit;
+        }
+    }
+    if unmatched != 0 || names.is_empty() {
+        return b"unknown".to_vec();
+    }
+    names
+}
+
+/// Parse `save <seconds> <changes> ...`; `Some([])` is `save ""`
+/// (config.c:setConfigSaveOption).
+pub(super) fn parse_save_points(value: &[u8]) -> Option<Vec<(i64, i64)>> {
+    let words: Vec<&[u8]> = value
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !words.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut points = Vec::with_capacity(words.len() / 2);
+    for pair in words.chunks(2) {
+        let seconds = string2ll(pair[0])?;
+        let changes = string2ll(pair[1])?;
+        if seconds < 1 || changes < 0 {
+            return None;
+        }
+        points.push((seconds, changes));
+    }
+    Some(points)
+}
+
+/// Canonical `save` text, or an error for an invalid pair list (used by
+/// `--save` and CONFIG SET).
+pub(super) fn canonical_save_points(value: &[u8]) -> Result<Vec<u8>, &'static str> {
+    parse_save_points(value)
+        .map(|points| save_points_text(&points))
+        .ok_or("Invalid save parameters")
+}
+
+fn save_points_text(points: &[(i64, i64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, (seconds, changes)) in points.iter().enumerate() {
+        if index > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(format!("{seconds} {changes}").as_bytes());
+    }
+    out
+}
+
 impl Server {
     // port of valkey-9.1.2 config.c:allowProtectedAction (`config` is the stored enum text)
     pub(super) fn allow_protected_action(&self, name: &[u8], client_is_local: bool) -> bool {
@@ -907,6 +1040,32 @@ impl Server {
             Kind::Notify => keyspace_events_string_to_flags(value)
                 .map(keyspace_events_flags_to_string)
                 .ok_or_else(|| "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.".to_string()),
+            Kind::Save => canonical_save_points(value).map_err(str::to_string),
+            Kind::ShutdownFlags => {
+                let words: Vec<&[u8]> = value
+                    .split(|b| b.is_ascii_whitespace())
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                if words.is_empty() {
+                    return Err(shutdown_flags_error());
+                }
+                let mut flags = SHUTDOWN_NOFLAGS;
+                for word in words {
+                    let Some((_, bit)) = SHUTDOWN_ON_SIG_ENUM
+                        .iter()
+                        .find(|(name, _)| eq(word, name.as_bytes()))
+                    else {
+                        return Err(shutdown_flags_error());
+                    };
+                    flags |= bit;
+                }
+                if flags & SHUTDOWN_NOSAVE != 0 && flags & SHUTDOWN_SAVE != 0 {
+                    return Err(
+                        "shutdown options SAVE and NOSAVE can't be used simultaneously".to_string(),
+                    );
+                }
+                Ok(shutdown_flags_text(flags))
+            }
         }
     }
 }
@@ -1072,6 +1231,96 @@ mod g9_throttle_config_tests {
             keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
+        );
+    }
+}
+
+/// ADR-0010 (c) step 4 sigterm: the `save` and `shutdown-on-sig*` grammar of
+/// valkey-9.1.2 config.c.
+#[cfg(test)]
+mod shutdown_config_tests {
+    use super::*;
+
+    fn set(server: &mut Server, name: &[u8], value: &[u8]) -> Vec<u8> {
+        server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            name.to_vec(),
+            value.to_vec(),
+        ])
+    }
+
+    #[test]
+    fn save_points_are_validated_and_canonical() {
+        assert_eq!(parse_save_points(b""), Some(Vec::new()));
+        assert_eq!(parse_save_points(b"900 1"), Some(vec![(900, 1)]));
+        assert_eq!(
+            parse_save_points(b"900 1  300 10"),
+            Some(vec![(900, 1), (300, 10)])
+        );
+        assert_eq!(parse_save_points(b"900"), None);
+        assert_eq!(parse_save_points(b"0 1"), None);
+        assert_eq!(parse_save_points(b"900 -1"), None);
+        assert_eq!(parse_save_points(b"x 1"), None);
+        let mut server = Server::new();
+        assert_eq!(set(&mut server, b"save", b"900 1 300 10"), b"+OK\r\n");
+        assert_eq!(
+            server.config.get(b"save".as_slice()),
+            Some(&b"900 1 300 10".to_vec())
+        );
+        let reply = set(&mut server, b"save", b"900");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("Invalid save parameters"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+    }
+
+    #[test]
+    fn shutdown_flags_match_the_valkey_enum() {
+        assert_eq!(shutdown_flags(b"default"), SHUTDOWN_NOFLAGS);
+        assert_eq!(
+            shutdown_flags(b"nosave force now"),
+            SHUTDOWN_NOSAVE | SHUTDOWN_FORCE | SHUTDOWN_NOW
+        );
+        assert_eq!(
+            shutdown_flags_text(SHUTDOWN_NOSAVE | SHUTDOWN_FORCE | SHUTDOWN_NOW),
+            b"nosave now force".to_vec()
+        );
+        let mut server = Server::new();
+        assert_eq!(
+            server
+                .config
+                .get(b"shutdown-on-sigterm".as_slice())
+                .map(Vec::as_slice),
+            Some(b"default".as_slice())
+        );
+        assert_eq!(
+            set(&mut server, b"shutdown-on-sigterm", b"nosave force now"),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            server.config.get(b"shutdown-on-sigterm".as_slice()),
+            Some(&b"nosave now force".to_vec())
+        );
+        let reply = set(&mut server, b"shutdown-on-sigterm", b"save nosave");
+        assert!(
+            String::from_utf8_lossy(&reply)
+                .contains("SAVE and NOSAVE can't be used simultaneously"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        let reply = set(&mut server, b"shutdown-on-sigint", b"bogus");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("must be one of the following"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        let reply = set(&mut server, b"shutdown-on-sigint", b"");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("must be one of the following"),
+            "{}",
+            String::from_utf8_lossy(&reply)
         );
     }
 }

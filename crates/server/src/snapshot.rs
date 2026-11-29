@@ -1169,6 +1169,14 @@ impl Server {
         // (`PumpSource::Tick`), so they count in `snapshot_pump_calls` and
         // `snapshot_pump_ahead_gated` like any event-loop tick pump.
         while self.snapshot.is_some() {
+            // A second SIGINT while the signal-driven final save runs must not
+            // wait for the save to finish (server.c:sigShutdownHandler's "You
+            // insist" path). Abort and join here, before the caller exits, so
+            // the temp file is removed and no writer thread is left behind.
+            if platform::signals::immediate_exit_requested() {
+                self.abort_snapshot_for_shutdown();
+                return Err(io::Error::other("shutdown insisted"));
+            }
             self.snapshot_tick(true);
             // The synchronous SAVE waits on background work (the writer draining views or
             // an over-cap record, back-pressure lifting): sleep instead of spinning at 100%.

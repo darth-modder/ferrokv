@@ -164,6 +164,9 @@ fn process_unblocked_clients(
 }
 
 pub(super) fn run() -> io::Result<()> {
+    // port of valkey-9.1.2 server.c:setupSignalHandlers (installed before the
+    // dataset load, like initServer).
+    platform::signals::install()?;
     let mut addr: SocketAddr = "127.0.0.1:6379".parse().unwrap();
     let mut aof_options = Options::default();
     let mut appendonly = false;
@@ -176,6 +179,8 @@ pub(super) fn run() -> io::Result<()> {
     let mut snapshot_reader_cpu = None;
     let mut hash_max_listpack_entries: Option<i64> = None;
     let mut hash_max_listpack_value: Option<i64> = None;
+    // `--save "900 1 ..."` / `--save ""` (config.c:setConfigSaveOption).
+    let mut save_points: Option<Vec<u8>> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -387,6 +392,16 @@ pub(super) fn run() -> io::Result<()> {
                 };
                 hash_max_listpack_value = Some(value);
             }
+            "--save" => {
+                let value = it.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "save needs a value")
+                })?;
+                save_points = Some(
+                    super::config::canonical_save_points(value.as_bytes())
+                        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?
+                        .to_vec(),
+                );
+            }
             _ => {}
         }
     }
@@ -406,6 +421,9 @@ pub(super) fn run() -> io::Result<()> {
     server
         .config
         .insert(b"dbfilename".to_vec(), dbfilename.into_bytes());
+    if let Some(value) = save_points {
+        server.config.insert(b"save".to_vec(), value);
+    }
     server.snapshot_slice_us = snapshot_slice_us;
     server.config.insert(
         b"snapshot-slice-us".to_vec(),
@@ -488,6 +506,14 @@ pub(super) fn run() -> io::Result<()> {
     let mut events = Events::with_capacity(1024);
     let mut client_interests = HashMap::new();
     loop {
+        // port of valkey-9.1.2 server.c:serverCron's `shutdown_asap` check: the
+        // handler only set a flag; the shutdown itself happens here, on the
+        // event-loop thread, so it can save and join the snapshot writer.
+        if platform::signals::pending() != 0 {
+            let sig = platform::signals::pending();
+            let immediate = platform::signals::immediate_exit_requested();
+            std::process::exit(server.shutdown_on_signal(sig, immediate));
+        }
         let mut poll_timeout = if server.snapshot_steps_inline() {
             Duration::ZERO
         } else if server.snapshot_active() {
@@ -501,7 +527,13 @@ pub(super) fn run() -> io::Result<()> {
             let wait = (deadline - crate::unix_ms() + 1).max(0) as u64;
             poll_timeout = poll_timeout.min(Duration::from_millis(wait));
         }
-        poll.poll(&mut events, Some(poll_timeout))?;
+        match poll.poll(&mut events, Some(poll_timeout)) {
+            Ok(()) => {}
+            // `poll(2)` is never restarted after a signal handler runs, so a
+            // SIGTERM/SIGINT surfaces as EINTR. The loop head consumes it.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
         // ADR-0010 (c) 4b: the iteration's active time starts when poll
         // returns (Valkey's `afterSleep` sets `server.el_start` there), so the
         // poll wait is excluded. `snapshot_tick` reads the previous iteration's
