@@ -12,6 +12,7 @@ goes to the same stdout, which verify_log_message reads.
 import ctypes, os, signal, socket, subprocess, sys, time
 
 TAKEN = {"port", "bind", "dir", "dbfilename", "enable-debug-command", "enable-protected-configs", "loglevel",
+         "save",
          "hash-max-listpack-entries", "hash-max-ziplist-entries",
          "hash-max-listpack-value", "hash-max-ziplist-value"}
 

@@ -34,7 +34,7 @@ citations exist yet, so no row is `yes`.)
 | `object.c` | `tryObjectEncoding`, `getObjectLength`, `objectCommand`, `objectComputeSize`, `memoryCommand`, `getSharedObject` | port | `crates/server/src/commands.rs` | no |
 | `util.c` | `string2ll`, `string2ull`, `string2ld`, `ll2string`, `ull2string`, `d2string`, `ld2string`, `stringmatchlen` | port | `crates/server/src/main.rs`, `crates/resp/src/lib.rs` | no |
 | `networking.c` | inline/multibulk parsing rules, `processInlineBuffer`, `processMultibulkBuffer`, `addReply*`, client input/output buffer limits, `CLIENT`, `AE_BARRIER`/client flags | port rules + redesign loop | `crates/resp/src/lib.rs`, `crates/server/src/network.rs`, `crates/server/src/commands.rs` | partly |
-| `server.c` | `serverCron`, `databasesCron`, `beforeSleep`, `processCommand`, `call`, `initServer` (cron/beforeSleep pieces) | port pieces + redesign loop | `crates/server/src/network.rs`, `crates/server/src/commands.rs` | partly |
+| `server.c` | `serverCron`, `databasesCron`, `beforeSleep`, `processCommand`, `call`, `initServer` (cron/beforeSleep pieces); `setupSignalHandlers`, `sigShutdownHandler`, `prepareForShutdown`, `finishShutdown` | port pieces + redesign loop | `crates/server/src/network.rs`, `crates/server/src/commands.rs`, `crates/platform/src/signals.rs` | partly |
 | `aof.c` | `feedAppendOnlyFile`, `flushAppendOnlyFile`, `loadAppendOnlyFiles`, `rewriteAppendOnlyFile`, propagated forms | adapt (port forms, redesign background rewrite/fsync) | `crates/server/src/commands.rs`, `crates/server/src/propagation.rs` | no |
 | `rdb.c` | string `DUMP`/`RESTORE` encodings, `rdbSaveLen`/`rdbLoadLen`, integer/LZF encodings, CRC64 trailer, `verifyDumpPayload`; P0-6c: `rdbSaveRawString`, `rdbSaveAuxField`, `rdbSaveKeyValuePair`, `rdbSaveRio`, `bgsaveCommand`, `saveCommand` | adapt (port format, redesign background save) | `crates/server/src/main.rs`, `crates/server/src/commands.rs`, `crates/server/src/snapshot.rs`, `crates/keyspace/src/snapshot_stream.rs` | partly (P0-6c functions cited) |
 | `lzf_c.c` | `lzf_compress`, `lzf_compress_core` | port (byte-exact) | `crates/server/src/main.rs` | partly |
@@ -86,8 +86,21 @@ citations exist yet, so no row is `yes`.)
   before the Db operation so it leaves `lastbgsave_status` unchanged. This is
   the same divergence as above, extended to the tail. Follow-up: "FLUSHDB/
   SWAPDB survive a save".
-- **FLUSHALL with save params** saves synchronously in Valkey (`db.c:814-818`). FerroKV has
-  no `save` configuration yet, so this is not ported (P1, with the `save` config).
+- **`save` points** are parsed with Valkey's grammar and CONFIG SET validation
+  (`config.c:setConfigSaveOption`), but FerroKV still has no periodic save scheduler:
+  the points are honoured only by the signal shutdown path (`prepareForShutdown`).
+  FLUSHALL with save params (`db.c:814-818`) is still not ported.
+- **Signal shutdown** (`crates/platform/src/signals.rs`, `crates/server/src/commands.rs`
+  `shutdown_on_signal`). `SIGTERM`/`SIGINT` set `shutdown_on_sigterm`/
+  `shutdown-on-sigint` flags (`default|save|nosave|now|force|safe|failover`, default
+  `default`) and the event loop performs `prepareForShutdown` with
+  `SHUTDOWN_NOFLAGS` semantics. A second SIGINT is an immediate exit 1 after the
+  writer is aborted and joined (Valkey calls `_exit(1)` from the handler; FerroKV
+  defers to the next event-loop checkpoint so no temp file or writer thread is left
+  behind). `now`/`safe`/`failover` are accepted and inert because FerroKV has no
+  replicas or cluster mode. Windows console control events (`SetConsoleCtrlHandler`)
+  map Ctrl+C/Ctrl+Break to SIGINT and close/logoff/shutdown to SIGTERM; Windows gives
+  a close event roughly five seconds, so a slower final save can be cut short.
 - **Quicklist node and header sizes.** A FerroKV node is 32 bytes and the header 48 (`sz` is 32
   bits), where Valkey's are 40 and 40. `MEMORY USAGE` of a list still reports what
   `objectComputeSize` gives in Valkey (Valkey's struct sizes and the reference build's jemalloc

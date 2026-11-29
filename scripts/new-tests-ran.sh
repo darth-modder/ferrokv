@@ -554,6 +554,17 @@ tests=(
   copy_step_spin_and_sleep_are_exclusive
   active_expiry_of_attached_uncaptured_huge_field_records_capture_bytes
   preempt_rusage_layout_matches_libc
+  sigterm_with_empty_save_exits_zero_without_a_dump
+  sigterm_with_save_points_writes_a_dump_and_exits_zero
+  sigterm_during_bgsave_aborts_cleanly_and_leaves_no_temp
+  a_second_sigint_exits_immediately_and_cleans_up
+  a_save_failure_on_signal_exits_one
+  save_points_are_validated_and_canonical
+  shutdown_flags_match_the_valkey_enum
+  a_second_sigint_requests_an_immediate_exit
+  sigint_after_another_signal_is_the_insist_case
+  a_second_sigterm_is_not_the_insist_case
+  begin_shutdown_keeps_a_later_sigint_immediate
 )
 rc=0
 : > "$out"
