@@ -502,11 +502,6 @@ tests=(
   g5_forced_expansion_and_max_chain_match_c_under_avoid
   prune_removes_inert_unmarked_entry_at_save_start
   prune_keeps_marked_entry
-  # ADR-0010 (c) step 4e-2b: in-process gate benches (ignored release tests).
-  g2b_capture_bench
-  g10_step_bench
-  g1b_attach_bench
-  g1b_thread_attach_bench
   # ADR-0010 (c) step 4e-2b fix2b: the addendum validity rules' deterministic test.
   g2b_rate_validity_rules
   # ADR-0010 (c) step 4e-2b fix3: portability/freshness deterministic tests.
@@ -549,6 +544,35 @@ macro_names=(
   set_over_a_visited_list_does_not_wait_executor_gated
   set_over_a_visited_list_does_not_wait_executor_probe
 )
+# Heavy in-process measurement benches. They are #[ignore] by design and CI never
+# runs them, so a check log shows them skipped rather than passing. The static
+# check below still requires their `fn` and its #[ignore] attribute, and the log
+# must show a nextest SKIP or a libtest "... ignored": absent or passing fails.
+ignored_by_design=(
+  g2b_capture_bench
+  g10_step_bench
+  g1b_attach_bench
+  g1b_thread_attach_bench
+)
+# True when the definition at file:line has an #[ignore] attribute in the
+# contiguous attribute/doc block immediately before it.
+has_ignore_attr() { # file line
+  awk -v ln="$2" '
+    NR < ln { line[NR] = $0; next }
+    NR == ln {
+      found = 0
+      for (i = ln - 1; i >= 1; i--) {
+        s = line[i]
+        if (s ~ /^[[:space:]]*(#\[|\/\/\/|\/\/!|\/\/|$)/) {
+          if (s ~ /^[[:space:]]*#\[[[:space:]]*ignore([[:space:]]|=|\])/) found = 1
+        } else {
+          break
+        }
+      }
+      exit(found ? 0 : 1)
+    }
+  ' "$1"
+}
 for t in "${tests[@]}"; do
   allowlisted=0
   for m in "${macro_names[@]}"; do
@@ -561,5 +585,23 @@ for t in "${tests[@]}"; do
   n=$(grep -cE "(PASS .*(::| )$t( |$))|(test (.*::)?$t( - should panic)? \.\.\. ok)" "$log" || true)
   echo "$t: $n" >> "$out"
   [ "$n" -ge 1 ] || rc=1
+done
+for t in "${ignored_by_design[@]}"; do
+  found=0
+  while IFS=: read -r file line _; do
+    [ -n "${file:-}" ] || continue
+    if has_ignore_attr "$file" "$line"; then found=1; break; fi
+  done < <(grep -rnE "fn[[:space:]]+$t[[:space:]]*\(" crates/ || true)
+  if [ "$found" -eq 0 ]; then
+    echo "ignored-by-design test is absent or lacks #[ignore]: $t" >&2
+    exit 1
+  fi
+  skipped=$(grep -cE "(SKIP .*(::| )$t( |$))|(test (.*::)?$t( - should panic)? \.\.\. ignored)" "$log" || true)
+  passed=$(grep -cE "(PASS .*(::| )$t( |$))|(test (.*::)?$t( - should panic)? \.\.\. ok)" "$log" || true)
+  echo "$t: $skipped" >> "$out"
+  if [ "$skipped" -lt 1 ] || [ "$passed" -ge 1 ]; then
+    echo "ignored-by-design test did not stay skipped: $t (skipped=$skipped passed=$passed)" >&2
+    rc=1
+  fi
 done
 exit $rc
