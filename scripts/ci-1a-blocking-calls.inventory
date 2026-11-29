@@ -776,6 +776,7 @@ not-executor	1	crates/server/src/snapshot.rs	long_iteration_tick_reaches_floor	s
 not-executor	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 executor-pumps	1	crates/server/src/snapshot.rs	park_not_hard_blocked	Some(h) => h.park_not_hard_blocked(),	production DbSink one-park; the executor caller wait_sink_pumping pumps between parks (H1)
 not-executor	1	crates/server/src/snapshot.rs	production_g14_head_clone	std::thread::yield_now();	test-harness bounded yield driving the save ticks
+not-executor	1	crates/server/src/snapshot.rs	pump_call_ceiling_cpu_bracket_within_budget	std::thread::sleep(Duration::from_millis(20));	4c fix round 2 item 5: test-harness gap between ceiling-regime ticks (not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	pump_call_never_exceeds_ceiling_plus_step	std::thread::sleep(Duration::from_millis(45));	4c fix round 1 item 5: test driver sleep between ticks (test-harness thread; not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	pump_gated_by_backpressure	std::thread::yield_now();	2b test-harness thread/driver (bounded wait or driver sleep; not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	pump_gated_by_hardcap	std::thread::yield_now();	2b test-harness thread/driver (bounded wait or driver sleep; not an executor pump wait)
