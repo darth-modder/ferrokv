@@ -90,8 +90,18 @@ impl Shape {
 pub enum Cmd {
     Hget,
     Hset,
+    /// `HSET` of a never-used L8 key, which must reply `:1`.
+    HsetNew,
     Sismember,
+    /// `SADD` of an existing member (a no-op, expected `:0`).
     Sadd,
+    /// `SADD` of the member just removed (expected `:1`).
+    SaddAdded,
+    /// `SREM` of an existing member (expected `:1`).
+    Srem,
+    /// The v7 set write op: `SREM m(i)` then `SADD m(i)` on the same
+    /// connection. Both commands are writes.
+    SetRewrite,
 }
 
 impl Cmd {
@@ -101,6 +111,8 @@ impl Cmd {
             "HSET" => Some(Cmd::Hset),
             "SISMEMBER" => Some(Cmd::Sismember),
             "SADD" => Some(Cmd::Sadd),
+            "SREM" => Some(Cmd::Srem),
+            "SETREWRITE" => Some(Cmd::SetRewrite),
             _ => None,
         }
     }
@@ -108,21 +120,28 @@ impl Cmd {
     pub fn name(self) -> &'static str {
         match self {
             Cmd::Hget => "HGET",
-            Cmd::Hset => "HSET",
+            Cmd::Hset | Cmd::HsetNew => "HSET",
             Cmd::Sismember => "SISMEMBER",
-            Cmd::Sadd => "SADD",
+            Cmd::Sadd | Cmd::SaddAdded => "SADD",
+            Cmd::Srem => "SREM",
+            Cmd::SetRewrite => "SREM+SADD",
         }
     }
 
     pub fn kind(self) -> Kind {
         match self {
-            Cmd::Hget | Cmd::Hset => Kind::Hash,
-            Cmd::Sismember | Cmd::Sadd => Kind::Set,
+            Cmd::Hget | Cmd::Hset | Cmd::HsetNew => Kind::Hash,
+            Cmd::Sismember | Cmd::Sadd | Cmd::SaddAdded | Cmd::Srem | Cmd::SetRewrite => Kind::Set,
         }
     }
 
     pub fn is_write(self) -> bool {
-        matches!(self, Cmd::Hset | Cmd::Sadd)
+        // v7: a plain SADD of an existing member is a no-op, never a write
+        // (review L4). The set write is the SREM+SADD pair.
+        matches!(
+            self,
+            Cmd::Hset | Cmd::HsetNew | Cmd::SaddAdded | Cmd::Srem | Cmd::SetRewrite
+        )
     }
 }
 
@@ -282,7 +301,9 @@ impl Spec {
                         .and_then(Json::as_str)
                         .ok_or_else(|| "ops[].cmd must be a string".to_string())?;
                     let cmd = Cmd::from_name(name).ok_or_else(|| {
-                        format!("unsupported op {name:?} (use HGET/HSET/SISMEMBER/SADD)")
+                        format!(
+                            "unsupported op {name:?} (use HGET/HSET/SISMEMBER/SADD/SREM/SETREWRITE)"
+                        )
                     })?;
                     let weight = match item.get("weight") {
                         None => 1,
@@ -332,8 +353,11 @@ impl Spec {
                             });
                         }
                         if write > 0 {
+                            // v7 `cells.G2.set_write_op`: the write is the
+                            // SREM+SADD pair; a plain SADD of an existing
+                            // member is a no-op and is never a write.
                             ops.push(Op {
-                                cmd: Cmd::Sadd,
+                                cmd: Cmd::SetRewrite,
                                 weight: write,
                             });
                         }
@@ -659,6 +683,24 @@ pub fn hash_value(seed: u64, shape: Shape, index: u64) -> Vec<u8> {
     }
 }
 
+/// The write payload `V'(i)` from `cells.G2.hash_write_op`: the shape value
+/// under tag `'x'` (so the HSET really changes bytes, not just the metadata),
+/// with the same length as the dataset value.
+pub fn hash_write_value(seed: u64, shape: Shape, index: u64) -> Vec<u8> {
+    match shape {
+        Shape::Tiny => {
+            let hex = sha256::tagged_hex(seed, "x", index);
+            hex.as_bytes()[..TINY_BYTES].to_vec()
+        }
+        Shape::HundredB => {
+            let mut text = sha256::tagged_hex(seed, "x", index);
+            text.push_str(&sha256::tagged_hex(seed, "y", index));
+            text.truncate(HUNDRED_BYTES);
+            text.into_bytes()
+        }
+    }
+}
+
 /// Set member for `index` and `shape`; never an integer.
 pub fn set_member(seed: u64, shape: Shape, index: u64) -> Vec<u8> {
     match shape {
@@ -746,6 +788,17 @@ mod tests {
     }
 
     #[test]
+    fn plain_sadd_is_not_a_write_but_the_set_rewrite_is() {
+        // v7: SADD of an existing member is a no-op (review L4).
+        assert!(!Cmd::Sadd.is_write());
+        assert!(!Cmd::Sismember.is_write());
+        assert!(Cmd::SetRewrite.is_write());
+        assert!(Cmd::Srem.is_write());
+        assert!(Cmd::SaddAdded.is_write());
+        assert!(Cmd::Hset.is_write());
+    }
+
+    #[test]
     fn derives_mix_from_type_and_read_pct() {
         let spec = Spec::parse(r#"{"type":"set","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"read_pct":90}"#)
             .unwrap();
@@ -753,7 +806,7 @@ mod tests {
         assert_eq!(spec.shape, Shape::Tiny);
         assert_eq!(spec.total_weight(), 100);
         assert_eq!(spec.ops[0].cmd, Cmd::Sismember);
-        assert_eq!(spec.ops[1].cmd, Cmd::Sadd);
+        assert_eq!(spec.ops[1].cmd, Cmd::SetRewrite);
     }
 
     #[test]
