@@ -560,19 +560,23 @@ tests=(
   a_second_sigint_exits_immediately_and_cleans_up
   a_save_failure_on_signal_keeps_serving_and_a_later_sigterm_exits
   a_save_failure_on_signal_with_force_exits_zero
+  a_second_sigint_during_a_failed_save_exits_one
   shutdown_on_sigterm_cli_flag_is_honoured
   shutdown_on_sigint_cli_flag_is_honoured
   shutdown_on_sigterm_config_file_is_honoured
   ready_to_exit_is_logged_at_warning_level
   sigterm_during_startup_load_takes_the_nosave_path
+  sigterm_during_aof_startup_load_takes_the_nosave_path
   save_points_are_validated_and_canonical
   save_points_use_strtoll_semantics
-  config_set_accepts_multi_arg_shutdown_flags
+  save_config_set_splits_on_literal_single_spaces
+  config_set_requires_one_value_for_multi_arg_configs
   shutdown_flags_match_the_valkey_enum
   a_second_sigint_requests_an_immediate_exit
   sigint_after_another_signal_is_the_insist_case
   a_second_sigterm_is_not_the_insist_case
   begin_shutdown_keeps_a_later_sigint_immediate
+  clear_does_not_drop_a_second_sigint_insist
 )
 rc=0
 : > "$out"

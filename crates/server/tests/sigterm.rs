@@ -35,7 +35,21 @@ impl Server {
     }
 
     fn start_with_dump(name: &str, extra: &[&str], dump: &[u8]) -> Self {
-        Self::build(name, extra, Some(dump), false, false)
+        Self::build_prepared(name, extra, false, false, |dir| {
+            std::fs::write(dir.join("dump.rdb"), dump)
+        })
+    }
+
+    fn start_with_aof(name: &str, extra: &[&str], aof: &[u8]) -> Self {
+        Self::build_prepared(name, extra, false, false, |dir| {
+            let aof_dir = dir.join("appendonlydir");
+            std::fs::create_dir_all(&aof_dir)?;
+            std::fs::write(
+                aof_dir.join("appendonly.aof.manifest"),
+                b"file appendonly.aof.1.incr.aof seq 1 type i\n",
+            )?;
+            std::fs::write(aof_dir.join("appendonly.aof.1.incr.aof"), aof)
+        })
     }
 
     fn start_with_log(name: &str, extra: &[&str]) -> Self {
@@ -49,13 +63,24 @@ impl Server {
         capture_log: bool,
         wait_ready: bool,
     ) -> Self {
+        Self::build_prepared(name, extra, capture_log, wait_ready, |dir| match dump {
+            Some(dump) => std::fs::write(dir.join("dump.rdb"), dump),
+            None => Ok(()),
+        })
+    }
+
+    fn build_prepared(
+        name: &str,
+        extra: &[&str],
+        capture_log: bool,
+        wait_ready: bool,
+        prepare: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("ferrokv-sigterm-{name}-{}", std::process::id()));
         for _ in 0..10 {
             std::fs::create_dir_all(&dir).unwrap();
-            if let Some(dump) = dump {
-                std::fs::write(dir.join("dump.rdb"), dump).unwrap();
-            }
+            prepare(&dir).unwrap();
             let port = {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 listener.local_addr().unwrap().port()
@@ -293,8 +318,21 @@ fn giant_dump(keys: usize) -> Vec<u8> {
     body
 }
 
+/// An AOF increment file with `sets` SET commands. The loader replays them one
+/// by one, so a large count keeps the synchronous startup load open long
+/// enough to deliver a shutdown signal while it runs.
+fn giant_aof(sets: usize) -> Vec<u8> {
+    let command = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+    let mut body = Vec::with_capacity(command.len() * sets);
+    for _ in 0..sets {
+        body.extend_from_slice(command);
+    }
+    body
+}
+
 /// Wait until the child has `path` open: at that point the startup load is
 /// running (the file is closed before the listener starts). Linux only.
+#[cfg(target_os = "linux")]
 fn wait_for_open_dump(pid: u32, path: &Path) -> bool {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -314,6 +352,7 @@ fn wait_for_open_dump(pid: u32, path: &Path) -> bool {
 /// (`/proc/<pid>/status`, `SigCgt`). The handler is installed before the startup
 /// load, so after this returns a signal is guaranteed to be latched rather than
 /// killing the process by default. Linux only.
+#[cfg(target_os = "linux")]
 fn wait_for_signal_handlers(pid: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -530,16 +569,16 @@ fn a_second_sigint_exits_immediately_and_cleans_up() {
         config_set(&server, "rdb-key-save-delay", "100000"),
         b"+OK\r\n"
     );
-    let started = Instant::now();
     server.signal(SIGINT);
     assert!(
         server.wait_for_temp(),
         "the signal-driven final save did not create a temp file"
     );
-    // Prove the window was really open for at least five seconds: the process
-    // is alive, the temp file still exists, and the dump has not been
-    // published. The theoretical window is ~12.8 s, so the second signal below
-    // is guaranteed to interrupt an active save rather than race its end.
+    // Start the clock after the temp file exists, so the sample is a full five
+    // seconds of an open save. 2048 x 16 KiB at 100 ms per 64 KiB chunk is
+    // 512 chunks, about 51 s, so the second signal below is guaranteed to
+    // interrupt an active save rather than race its end.
+    let started = Instant::now();
     while started.elapsed() < Duration::from_secs(5) {
         assert!(
             server.alive(),
@@ -723,6 +762,7 @@ fn ready_to_exit_is_logged_at_warning_level() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sigterm_during_startup_load_takes_the_nosave_path() {
     // A large dump makes the synchronous startup load long enough to signal
@@ -757,5 +797,86 @@ fn sigterm_during_startup_load_takes_the_nosave_path() {
     assert!(
         server.temp_files().is_empty(),
         "the loading NOSAVE path must not create a temp file"
+    );
+}
+
+/// Submit SIGINT while a slow final save that will fail is still running. The
+/// failed-save branch must act on the insist (exit 1), not clear it. This is
+/// the end-to-end counterpart of the platform test that a cancel keeps the
+/// second-SIGINT flag.
+#[test]
+fn a_second_sigint_during_a_failed_save_exits_one() {
+    let mut server = Server::start_with_log("savefail-insist", &["--save", "1 1"]);
+    server.set_many_values(2048, &vec![b'x'; 16 * 1024]);
+    assert_eq!(
+        config_set(&server, "rdb-key-save-delay", "100000"),
+        b"+OK\r\n"
+    );
+    // A directory at the destination makes the final rename fail
+    // (rdb.c:rdbSaveIo / durable_replace).
+    std::fs::create_dir(server.dump()).unwrap();
+    server.signal(SIGTERM);
+    assert!(
+        server.wait_for_temp(),
+        "the signal-driven final save did not create a temp file"
+    );
+    server.signal(SIGINT);
+    let status = server.wait_exit(Duration::from_secs(15));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "SIGINT during the failed save must exit 1 (got {status:?})"
+    );
+    assert!(
+        server.temp_files().is_empty(),
+        "the insisted exit left a temp file: {:?}",
+        server.temp_files()
+    );
+    assert!(
+        server.dump().is_dir(),
+        "the failed save must not replace the destination"
+    );
+}
+
+/// A SIGTERM during an AOF startup load takes the NOSAVE path: the signal is
+/// latched by the AOF loader, so no final RDB dump is written even though
+/// save points are configured.
+#[cfg(target_os = "linux")]
+#[test]
+fn sigterm_during_aof_startup_load_takes_the_nosave_path() {
+    // 500k complete SET commands (~15 MiB) keep the replay open long enough for
+    // the /proc open-file probe to see it and deliver SIGTERM, without making
+    // the release suite spend tens of seconds replaying a larger file.
+    let aof = giant_aof(500_000);
+    let mut server =
+        Server::start_with_aof("aofload", &["--appendonly", "yes", "--save", "1 1"], &aof);
+    let pid = server.child.id();
+    assert!(
+        wait_for_signal_handlers(pid),
+        "the server did not install the SIGTERM/SIGINT handlers"
+    );
+    let incr = server
+        .dir
+        .join("appendonlydir")
+        .join("appendonly.aof.1.incr.aof");
+    assert!(
+        wait_for_open_dump(pid, &incr),
+        "the startup load never opened the AOF increment file"
+    );
+    server.signal(SIGTERM);
+    let status = server.wait_exit(Duration::from_secs(120));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "SIGTERM during the AOF load must exit 0 (got {status:?})"
+    );
+    assert_eq!(status.signal(), None, "SIGTERM must not kill the process");
+    assert!(
+        !server.dump().exists(),
+        "a signal during AOF loading must take NOSAVE, not write a dump"
+    );
+    assert!(
+        server.temp_files().is_empty(),
+        "the AOF loading NOSAVE path must not create a temp file"
     );
 }
