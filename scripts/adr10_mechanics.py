@@ -17,6 +17,10 @@ from pathlib import Path
 heartbeat_s = 5
 engine_ready_timeout_s = 600
 loadgen_max_duration_s = 3600
+# A DEBUG DIGEST is O(dataset): a bare per-connection timeout is scale-unsafe.
+# The engine module computes max(floor, per_gib * dataset GiB).
+digest_timeout_s_per_gib = 600
+digest_timeout_floor_s = 60
 
 # FQ-10 / FQ-33: the frozen gate-CLI flags a gate record may not carry.
 FORBIDDEN_GATE_FLAGS = ("--short", "--reps", "--max-configs", "--g15-loads",
@@ -55,6 +59,8 @@ MECHANICS = {
     "heartbeat_s": _constant(heartbeat_s),
     "engine_ready_timeout_s": _constant(engine_ready_timeout_s),
     "loadgen_max_duration_s": _constant(loadgen_max_duration_s),
+    "digest_timeout_s_per_gib": _constant(digest_timeout_s_per_gib),
+    "digest_timeout_floor_s": _constant(digest_timeout_floor_s),
     "save_poll_s": save_poll_s,
     "r1_warmup_s": r1_warmup_s,
     "drain_timeout_s_per_byte": drain_timeout_s_per_byte,

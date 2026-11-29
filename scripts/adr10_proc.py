@@ -275,6 +275,14 @@ class Child:
         self.supervisor.registry.mark(self.entry, "exited")
         return rc
 
+    def signal(self, sig):
+        """Send `sig` only after re-checking the registered identity.
+
+        This is the graceful-stop primitive: it never signals a pid that has
+        been reused or whose boot_id/starttime no longer matches the registry.
+        """
+        return self.supervisor.signal_identity(self.entry, sig)
+
     def kill(self):
         result = self.supervisor.kill_identity(self.entry)
         try:
@@ -455,6 +463,32 @@ class ProcSupervisor:
         except (ChildProcessError, OSError):
             pass
         return "killed"
+
+    def signal_identity(self, entry, sig):
+        """Send `sig` to a registered identity, or report why it was refused.
+
+        Identity is `(pid, starttime, boot_id)` (plus a `sid` check when the
+        registry recorded one).  A vanished or reused pid is never signalled.
+        """
+        stat = _proc_stat(entry["pid"])
+        if stat is None or stat["state"] == "Z":
+            return {"pid": entry["pid"], "result": "gone", "signal": int(sig)}
+        current = {"starttime": stat["starttime"], "boot_id": boot_id()}
+        if not _same_identity(entry, current):
+            return {"pid": entry["pid"], "result": "reused",
+                    "signal": int(sig)}
+        if entry.get("sid") is not None and stat["sid"] != int(entry["sid"]):
+            return {"pid": entry["pid"], "result": "reused",
+                    "signal": int(sig)}
+        try:
+            os.kill(entry["pid"], sig)
+        except ProcessLookupError:
+            return {"pid": entry["pid"], "result": "gone", "signal": int(sig)}
+        except PermissionError:
+            return {"pid": entry["pid"], "result": "denied",
+                    "signal": int(sig)}
+        return {"pid": entry["pid"], "result": "signalled",
+                "signal": int(sig)}
 
     def kill_identity(self, entry):
         """Kill a registry identity and its session-provenance descendants.

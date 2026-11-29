@@ -17,6 +17,7 @@ import copy
 import csv
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import math
@@ -308,6 +309,8 @@ def test_evaluator_literal_grep():
 def test_mechanics_values_and_sha():
     assert (mechanics.heartbeat_s, mechanics.engine_ready_timeout_s,
             mechanics.loadgen_max_duration_s) == (5, 600, 3600)
+    assert (mechanics.digest_timeout_s_per_gib,
+            mechanics.digest_timeout_floor_s) == (600, 60)
     assert len(mechanics.sha256()) == 64
     assert all(callable(value) for value in mechanics.MECHANICS.values())
     loaded = real_spec()
@@ -324,6 +327,8 @@ def test_mechanics_values_and_sha():
     assert mechanics.MECHANICS["r1_warmup_s"](loaded) == 5
     assert mechanics.MECHANICS["drain_timeout_s_per_byte"](loaded) \
         == 30 / 2 ** 30
+    assert mechanics.MECHANICS["digest_timeout_s_per_gib"](loaded) == 600
+    assert mechanics.MECHANICS["digest_timeout_floor_s"](loaded) == 60
 
 
 def test_strict_fallback_parses_the_real_spec():
@@ -4559,6 +4564,38 @@ def test_proc_kill_identity_freezes_and_rechecks():
         child.kill()
 
 
+def test_proc_child_signal_rechecks_the_identity_before_killing():
+    root = proc_scratch("child-signal")
+    supervisor = proc.ProcSupervisor(root)
+    child = supervisor.spawn("engine", SLEEPER)
+    real_kill = os.kill
+    signals = []
+
+    def spy_kill(pid, sig):
+        if pid == child.pid:
+            signals.append(sig)
+        return real_kill(pid, sig)
+
+    os.kill = spy_kill
+    try:
+        original = dict(child.entry)
+        child.entry["starttime"] = original["starttime"] + 1
+        reused = child.signal(signal.SIGTERM)
+        assert reused["result"] == "reused", reused
+        assert signals == [], f"a reused identity was signalled: {signals}"
+        assert child.alive(), "a reused identity killed the process"
+        child.entry.clear()
+        child.entry.update(original)
+        sent = child.signal(signal.SIGTERM)
+        assert sent["result"] == "signalled", sent
+        assert signal.SIGTERM in signals, signals
+        assert child.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        os.kill = real_kill
+        if child.alive():
+            child.kill()
+
+
 def test_proc_zombie_is_not_a_survivor():
     root = proc_scratch("zombie")
     spawner = None
@@ -4574,7 +4611,15 @@ def test_proc_zombie_is_not_a_survivor():
             start_new_session=True)
         spawner = holder
         assert wait_path(root / "zombie.pid"), "no zombie was created"
-        dead_pid = int((root / "zombie.pid").read_text().strip())
+        deadline = time.monotonic() + 5.0
+        dead_pid = None
+        while time.monotonic() < deadline:
+            text = (root / "zombie.pid").read_text().strip()
+            if text:
+                dead_pid = int(text)
+                break
+            time.sleep(0.01)
+        assert dead_pid is not None, "the zombie pid file stayed empty"
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             stat = stat_identity(dead_pid)
@@ -6691,6 +6736,9 @@ class _R8Client:
         self.calls.append(tuple(args))
         return self._raw(*args)
 
+    def close(self):
+        pass
+
 
 def _r8_session(directory):
     session = engine.EngineSession.__new__(engine.EngineSession)
@@ -6770,6 +6818,7 @@ def test_r8_prepare_input_is_a_fresh_hashed_copy():
 def test_r8_dump_inode_differs_but_sha_may_equal_the_input():
     directory = scratch_dir("r8-inode-sha")
     session = _r8_session(directory)
+    session.wait_save = lambda *args, **kwargs: {"status": "ok"}
     payload = b"identical-content"
     (directory / "dump.rdb").write_bytes(payload)
     renamed = session.rename_input()
@@ -6777,7 +6826,7 @@ def test_r8_dump_inode_differs_but_sha_may_equal_the_input():
     assert (directory / "input.rdb").read_bytes() == payload
     # FQ-11: a fresh file with the same bytes is fine; only the inode differs.
     (directory / "dump.rdb").write_bytes(payload)
-    dump = session.capture_dump("A")
+    dump = session.capture_dump("A", saves_before=0)
     assert dump["sha256"] == renamed["input_sha256"] == hashlib.sha256(
         payload).hexdigest()
     assert dump["inode"] != dump["input_inode"]
@@ -6786,11 +6835,12 @@ def test_r8_dump_inode_differs_but_sha_may_equal_the_input():
     # A hard link is the same inode: C13 ERROR, never a pass.
     directory2 = scratch_dir("r8-inode-same")
     session2 = _r8_session(directory2)
+    session2.wait_save = lambda *args, **kwargs: {"status": "ok"}
     (directory2 / "dump.rdb").write_bytes(b"x")
     session2.rename_input()
     os.link(directory2 / "input.rdb", directory2 / "dump.rdb")
     try:
-        session2.capture_dump("B")
+        session2.capture_dump("B", saves_before=0)
     except engine.EngineError:
         pass
     else:
@@ -6909,6 +6959,256 @@ def test_r8_shutdown_classifies_timeout_and_clean_exit():
     session2.client = None
     got = session2.shutdown(timeout=0.2)
     assert got["expected"] is False and got["signal"] == 9, got
+
+
+def _r8_persistence(fields):
+    raw = ("# Persistence\r\n"
+           + "".join(f"{key}:{value}\r\n" for key, value in fields.items())
+           ).encode()
+    return raw, raw
+
+
+def test_r8_shutdown_uses_sigterm_not_a_shutdown_command():
+    directory = scratch_dir("r8-sigterm-only")
+    supervisor = proc.ProcSupervisor(directory / "supervised")
+    script = directory / "child.py"
+    script.write_text(
+        "import signal,sys,time\n"
+        "def _clean(*_a):\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, _clean)\n"
+        "open(sys.argv[1], 'w').write('ready\\n')\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n")
+    ready = directory / "ready"
+    child = supervisor.spawn("engine", [sys.executable, str(script),
+                                        str(ready)])
+    deadline = time.monotonic() + 10
+    while not ready.exists():
+        if time.monotonic() >= deadline:
+            child.kill()
+            raise AssertionError("fake engine child never became ready")
+        time.sleep(0.01)
+    client = _R8Client(cmd=lambda *args: b"")
+    session = _r8_session(directory)
+    session.child = child
+    session.client = client
+    got = session.shutdown(timeout=1)
+    assert got["expected"] is True and got["returncode"] == 0, got
+    assert not any(call and call[0] == "SHUTDOWN" for call in client.calls), (
+        f"a command-based stop was used: {client.calls}")
+
+
+def test_r8_wait_ready_uses_the_mechanics_timeout():
+    signature = inspect.signature(engine.EngineSession.wait_ready)
+    assert signature.parameters["timeout"].default is None, (
+        "wait_ready must take its timeout from adr10_mechanics")
+    saved_timeout = engine.mechanics.engine_ready_timeout_s
+    saved_monotonic = engine.time.monotonic
+    saved_sleep = engine.time.sleep
+    clock = [0.0]
+
+    def fake_monotonic():
+        value = clock[0]
+        clock[0] += 1.0
+        return value
+
+    session = _r8_session(scratch_dir("r8-ready-timeout"))
+
+    def no_connect():
+        raise OSError("no engine")
+
+    session.connect = no_connect
+    engine.mechanics.engine_ready_timeout_s = 0.001
+    engine.time.monotonic = fake_monotonic
+    engine.time.sleep = lambda _s: None
+    try:
+        try:
+            session.wait_ready()
+        except engine.EngineError as exc:
+            assert "0.001" in str(exc), exc
+        else:
+            raise AssertionError("an always-loading engine was ready")
+    finally:
+        engine.mechanics.engine_ready_timeout_s = saved_timeout
+        engine.time.monotonic = saved_monotonic
+        engine.time.sleep = saved_sleep
+
+
+def test_r8_digest_timeout_scales_with_the_dataset():
+    assert (mechanics.digest_timeout_s_per_gib,
+            mechanics.digest_timeout_floor_s) == (600, 60)
+    assert engine.digest_timeout_s(0) == 60
+    assert engine.digest_timeout_s(engine.GIB) == 600
+    assert engine.digest_timeout_s(2 * engine.GIB) == 1200
+    params = inspect.signature(engine.EngineSession.debug_digest).parameters
+    assert params["dataset_bytes"].default is inspect.Parameter.empty
+
+
+def test_r8_verify_load_requires_both_expected_configs():
+    params = inspect.signature(engine.EngineSession.verify_load).parameters
+    for name in ("expected_config", "expected_valkey_config"):
+        assert params[name].default is inspect.Parameter.empty, (
+            f"verify_load {name} must not default to None")
+    session = _r8_session(scratch_dir("r8-verify-load-required"))
+    try:
+        session.verify_load({})
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("verify_load without expected config was accepted")
+
+
+def test_r8_wait_save_requires_ok_and_an_incremented_counter():
+    directory = scratch_dir("r8-wait-save")
+    (directory / "dump.rdb").write_bytes(b"dump")
+    session = _r8_session(directory)
+    ok = _R8Client(cmd_raw=lambda *args: _r8_persistence(
+        {"rdb_bgsave_in_progress": "0", "rdb_last_bgsave_status": "ok",
+         "rdb_saves": "1"}))
+    session.connect = lambda: ok
+    evidence = directory / "info_save.txt"
+    got = session.wait_save(0, evidence_path=evidence)
+    assert got["status"] == "ok" and got["rdb_saves"] == 1
+    assert evidence.exists() and got["path"] == str(evidence)
+    # A delayed failure is a BgsaveError, never an accepted dump.
+    failed = _R8Client(cmd_raw=lambda *args: _r8_persistence(
+        {"rdb_bgsave_in_progress": "0", "rdb_last_bgsave_status": "err",
+         "rdb_saves": "1"}))
+    session.connect = lambda: failed
+    try:
+        session.wait_save(0)
+    except engine.BgsaveError:
+        pass
+    else:
+        raise AssertionError("rdb_last_bgsave_status:err was accepted")
+    # A completed status with an unchanged counter is not a completed save.
+    stale = _R8Client(cmd_raw=lambda *args: _r8_persistence(
+        {"rdb_bgsave_in_progress": "0", "rdb_last_bgsave_status": "ok",
+         "rdb_saves": "0"}))
+    session.connect = lambda: stale
+    try:
+        session.wait_save(0, timeout=0.05)
+    except engine.BgsaveError:
+        pass
+    else:
+        raise AssertionError("an unincremented rdb_saves was accepted")
+
+
+def test_r8_capture_dump_waits_for_the_save():
+    directory = scratch_dir("r8-capture-waits")
+    (directory / "dump.rdb").write_bytes(b"dump")
+    session = _r8_session(directory)
+    session.input_inode = 1
+    session.connect = lambda: _R8Client(
+        cmd_raw=lambda *args: _r8_persistence(
+            {"rdb_bgsave_in_progress": "0",
+             "rdb_last_bgsave_status": "err", "rdb_saves": "1"}))
+    try:
+        session.capture_dump("A", saves_before=0)
+    except engine.BgsaveError:
+        pass
+    else:
+        raise AssertionError("capture_dump accepted a failed BGSAVE")
+    assert (directory / "dump.rdb").exists(), (
+        "a failed save was renamed into a dump")
+
+
+def test_r8_prepare_input_requires_a_new_folder():
+    cache = scratch_dir("r8-fresh-folder")
+    source = cache / "cache.rdb"
+    source.write_bytes(b"bytes")
+    expected = hashlib.sha256(source.read_bytes()).hexdigest()
+    rep = cache / "existing"
+    rep.mkdir()
+    session = _r8_session(rep)
+    try:
+        session.prepare_input(source, expected)
+    except engine.EngineError:
+        pass
+    else:
+        raise AssertionError("an existing rep folder was reused")
+
+
+def test_r8_check_rdb_raises_on_a_bad_dump():
+    directory = scratch_dir("r8-check-rdb")
+    dump = directory / "dump.rdb"
+    dump.write_bytes(b"not-an-rdb")
+
+    def checker(name, rc):
+        path = directory / name
+        path.write_text(f"#!/usr/bin/env python3\nimport sys\nsys.exit({rc})\n")
+        path.chmod(0o755)
+        return path
+
+    session = _r8_session(directory)
+    session.check_rdb_bin = checker("bad-check", 1)
+    try:
+        session.check_rdb(dump)
+    except engine.EngineError:
+        pass
+    else:
+        raise AssertionError("valkey-check-rdb rc=1 was returned as success")
+    session.check_rdb_bin = checker("good-check", 0)
+    assert session.check_rdb(dump)["rc"] == 0
+
+
+def test_r8_rename_noreplace_never_overwrites():
+    directory = scratch_dir("r8-rename-noreplace")
+    source = directory / "dump.rdb"
+    target = directory / "input.rdb"
+    source.write_bytes(b"source")
+    target.write_bytes(b"target")
+    try:
+        engine.rename_noreplace(source, target)
+    except engine.EngineError:
+        pass
+    else:
+        raise AssertionError("an existing target was overwritten")
+    assert target.read_bytes() == b"target"
+    assert source.read_bytes() == b"source"
+    saved = engine._renameat2_noreplace
+    engine._renameat2_noreplace = lambda *_args: False
+    try:
+        try:
+            engine.rename_noreplace(source, target)
+        except engine.EngineError:
+            pass
+        else:
+            raise AssertionError("the link fallback overwrote a target")
+    finally:
+        engine._renameat2_noreplace = saved
+    assert target.read_bytes() == b"target"
+    moved = directory / "moved.rdb"
+    engine.rename_noreplace(source, moved)
+    assert not source.exists() and moved.read_bytes() == b"source"
+
+
+def test_r8_verify_load_pins_its_info_read():
+    directory = scratch_dir("r8-info-verify")
+    raw = (b"# Server\r\nprocess_id:999\r\n# Persistence\r\nloading:0\r\n")
+    session = _r8_session(directory)
+    session.child = types.SimpleNamespace(pid=4242)
+    session.connect = lambda: _R8Client(cmd_raw=lambda *args: (raw, raw))
+    try:
+        session.verify_load({}, expected_config={}, expected_valkey_config={})
+    except engine.EngineError:
+        pass
+    else:
+        raise AssertionError("a foreign process_id was accepted")
+    pinned = directory / "info_verify.txt"
+    assert pinned.exists() and pinned.read_bytes() == raw
+
+
+def test_r8_rdb_saves_is_a_pinned_read():
+    directory = scratch_dir("r8-rdb-saves-pinned")
+    raw = b"# Persistence\r\nrdb_saves:7\r\n"
+    session = _r8_session(directory)
+    session.connect = lambda: _R8Client(cmd_raw=lambda *args: (raw, raw))
+    path = directory / "info_saves_before.txt"
+    got = session.rdb_saves(path)
+    assert got["value"] == 7 and got["path"] == str(path)
+    assert path.read_bytes() == raw
 
 
 def test_r7_bracket_start_refuses_a_missing_ready_parent():

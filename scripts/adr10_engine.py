@@ -5,7 +5,10 @@ Owns steps 1-7 and 13-24 of the R1 timeline for one engine process: fresh
 cache-RDB copy and C4 sha, frozen argv, readiness, load verification, input
 rename, per-phase dump capture, check-rdb, a fresh Valkey load, digests,
 shutdown and the exit class.  Every engine and verifying Valkey is spawned
-through `adr10_proc.ProcSupervisor`; evidence files use `O_EXCL`.
+through `adr10_proc.ProcSupervisor`; evidence files are created `O_EXCL`
+(`"xb"`), and the two evidence renames (`dump.rdb -> input.rdb` and
+`dump.rdb -> dump.<phase>.rdb`) use `renameat2(RENAME_NOREPLACE)`, so no
+capture can overwrite an existing file.
 
 INFO captures use only the allowlisted sections the table needs (v8.5
 `common.memory_sampler.info_sections`): `server`, `memory`, `persistence`,
@@ -14,6 +17,8 @@ INFO captures use only the allowlisted sections the table needs (v8.5
 refused before a socket sees them.  Raw INFO text and the raw `CONFIG GET`
 reply (RESP bytes, `FT-10`) are written with their sha256.  Stdlib only.
 """
+import ctypes
+import errno
 import hashlib
 import os
 import signal
@@ -25,8 +30,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adr10_dataset as dataset  # noqa: E402
+import adr10_mechanics as mechanics  # noqa: E402
 
 MIB = 1024 * 1024
+GIB = 1024 * MIB
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
 
 INFO_PRE_SECTIONS = ("server", "memory", "persistence", "stats")
 INFO_POST_SECTIONS = ("memory", "persistence", "stats")
@@ -59,6 +68,64 @@ sha256_file = dataset.sha256_file
 
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def digest_timeout_s(dataset_bytes):
+    """The scale-aware DEBUG DIGEST socket timeout (design §1.9 mechanics)."""
+    return max(mechanics.digest_timeout_floor_s,
+               mechanics.digest_timeout_s_per_gib
+               * (float(dataset_bytes) / GIB))
+
+
+def _renameat2_noreplace(source, target):
+    """Try the Linux no-replace rename; return False if the syscall is absent.
+
+    A real syscall error other than EEXIST/ENOSYS/EINVAL is re-raised.
+    """
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return False
+    func = getattr(libc, "renameat2", None)
+    if func is None:
+        return False
+    func.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                     ctypes.c_char_p, ctypes.c_uint]
+    func.restype = ctypes.c_int
+    rc = func(AT_FDCWD, os.fsencode(str(source)), AT_FDCWD,
+              os.fsencode(str(target)), RENAME_NOREPLACE)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+        return False
+    raise OSError(err, os.strerror(err))
+
+
+def rename_noreplace(source, target):
+    """Atomically rename `source` to `target` without ever replacing it.
+
+    Linux `renameat2(RENAME_NOREPLACE)` is the only implementation that both
+    refuses an existing target and leaves no source behind.  The fallback
+    links and then raises: completing it would need `unlink`, and deletes are
+    forbidden in this rig.
+    """
+    source = Path(source)
+    target = Path(target)
+    try:
+        if _renameat2_noreplace(source, target):
+            return
+    except FileExistsError:
+        raise EngineError(f"{target} already exists; refusing to overwrite")
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        raise EngineError(f"{target} already exists; refusing to overwrite")
+    except OSError as exc:
+        raise EngineError(f"{source} -> {target} link fallback failed: {exc}")
+    raise EngineError(
+        "renameat2(RENAME_NOREPLACE) is unavailable; the link fallback "
+        "cannot complete without an unlink, and deletes are forbidden")
 
 
 def _tail(path, limit=4000):
@@ -220,12 +287,14 @@ class EngineSession:
 
     # -- steps 1-2 -----------------------------------------------------
     def prepare_input(self, cache_rdb, expected_sha):
-        """Fresh copy of the cache RDB to `rep_dir/dump.rdb`, hashed (C4)."""
-        self.rep_dir.mkdir(parents=True, exist_ok=True)
-        target = self.rep_dir / DUMP_NAME
-        if target.exists():
+        """Fresh copy of the cache RDB to a brand-new rep folder, hashed (C4)."""
+        try:
+            self.rep_dir.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
             raise EngineError(
-                f"{target} already exists; every rep needs a fresh copy")
+                f"{self.rep_dir} already exists; every rep needs a fresh "
+                f"folder")
+        target = self.rep_dir / DUMP_NAME
         digest = hashlib.sha256()
         size = 0
         try:
@@ -270,15 +339,26 @@ class EngineSession:
             self.client = self._connect(timeout=5.0)
         return self.client
 
-    def _info_fields(self, *, post=False, commandstats=False):
-        sections = sections_for(post=post, commandstats=commandstats)
+    def _read_info(self, sections, path=None):
+        """Read INFO; pin the raw text when `path` is given."""
         raw, value = self.connect().cmd_raw("INFO", *sections)
         if isinstance(value, dataset.Err):
             raise EngineError(f"INFO {sections} failed: {value!r}")
-        return parse_info(value)
+        if path is not None:
+            self._write_new(path, value)
+        return {"raw": value, "sha256": sha256_bytes(value),
+                "fields": parse_info(value), "path": str(path) if path else None}
 
     # -- step 4 --------------------------------------------------------
-    def wait_ready(self, timeout=120.0):
+    def wait_ready(self, timeout=None):
+        """PING + `loading:0`; the INFO read is not pinned.
+
+        Readiness is a control-flow gate only: `t.engine_ready` is the
+        monotonic clock, so this unpinned read cannot feed a record field.
+        The timeout is the design §1.9 `engine_ready_timeout_s`.
+        """
+        if timeout is None:
+            timeout = mechanics.engine_ready_timeout_s
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
@@ -333,10 +413,19 @@ class EngineSession:
         return bool(value)
 
     # -- step 5 --------------------------------------------------------
-    def verify_load(self, manifest, *, expected_dbsize=None,
-                    expected_config=None, expected_valkey_config=None):
+    def verify_load(self, manifest, *, expected_config, expected_valkey_config,
+                    expected_dbsize=None):
+        """Verify load and CONFIG; both expected configs are mandatory.
+
+        Omitting either keyword is a TypeError at the call site, so neither a
+        gate nor a dev path can silently skip the §1.4 config checks.  The
+        `INFO` read that supplies `process_id`/`loading` is pinned to
+        `info_verify.txt` because `process_id` is a record field (C15).
+        """
         client = self.connect()
-        fields = self._info_fields()
+        info = self._read_info(sections_for(),
+                               self.rep_dir / "info_verify.txt")
+        fields = info["fields"]
         pid = fields.get("process_id")
         if pid is None:
             raise EngineError("INFO server has no process_id")
@@ -417,10 +506,8 @@ class EngineSession:
         target = self.rep_dir / INPUT_NAME
         if not source.exists():
             raise EngineError(f"{source} is absent before the rename")
-        if target.exists():
-            raise EngineError(f"{target} already exists")
         inode = source.stat().st_ino
-        os.rename(source, target)
+        rename_noreplace(source, target)
         if source.exists() or not target.exists():
             raise EngineError("input rename did not move dump.rdb")
         self.input_inode = inode
@@ -441,25 +528,67 @@ class EngineSession:
         return {"send_ns": send_ns, "reply_ns": reply_ns,
                 "reply": reply.decode(), "rtt_ms": (reply_ns - send_ns) / 1e6}
 
-    def rdb_saves(self):
-        fields = parse_info(self.connect().cmd("INFO", "persistence"))
-        value = fields.get("rdb_saves")
+    def rdb_saves(self, path):
+        """A pinned `INFO persistence` read of `rdb_saves` (C25 input)."""
+        info = self._read_info(("persistence",), path)
+        value = info["fields"].get("rdb_saves")
         if value is None:
             raise EngineError("INFO persistence has no rdb_saves")
-        return int(value)
+        return {"value": int(value), "path": info["path"],
+                "sha256": info["sha256"], "fields": info["fields"]}
+
+    def wait_save(self, saves_before, *, timeout=None, evidence_path=None):
+        """Wait for a completed BGSAVE and validate its terminal status.
+
+        The in-progress polls are progress-only; the read that satisfies the
+        condition is pinned to `evidence_path` (when given) because its
+        `rdb_last_bgsave_status`/`rdb_saves` feed C25.  A reported error, a
+        vanished dump, or a timeout is a `BgsaveError` (N15).
+        """
+        if timeout is None:
+            timeout = mechanics.engine_ready_timeout_s
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            info = self._read_info(("persistence",))
+            fields = info["fields"]
+            status = fields.get("rdb_last_bgsave_status")
+            if status == "err":
+                raise BgsaveError("rdb_last_bgsave_status:err")
+            saves = fields.get("rdb_saves")
+            try:
+                saves = int(saves) if saves is not None else None
+            except ValueError:
+                saves = None
+            last = (f"in_progress={fields.get('rdb_bgsave_in_progress')!r} "
+                    f"status={status!r} rdb_saves={saves!r}")
+            finished = (fields.get("rdb_bgsave_in_progress") == "0"
+                        and status == "ok"
+                        and saves is not None and saves >= saves_before + 1)
+            if finished:
+                if not (self.rep_dir / DUMP_NAME).exists():
+                    raise BgsaveError(
+                        "save finished but dump.rdb is absent")
+                if evidence_path is not None:
+                    self._write_new(evidence_path, info["raw"])
+                return {"status": status, "rdb_saves": saves,
+                        "path": str(evidence_path) if evidence_path else None,
+                        "sha256": info["sha256"]}
+            time.sleep(0.01)
+        raise BgsaveError(f"save did not finish within {timeout}s: {last}")
 
     # -- steps 17, 23 --------------------------------------------------
-    def capture_dump(self, phase):
+    def capture_dump(self, phase, *, saves_before):
         source = self.rep_dir / DUMP_NAME
         target = self.rep_dir / f"dump.{phase}.rdb"
-        if not source.exists():
-            raise EngineError(f"phase {phase}: no {DUMP_NAME} to capture")
-        if target.exists():
-            raise EngineError(f"{target} already exists")
         if self.input_inode is None:
             raise EngineError("capture_dump before rename_input")
+        self.wait_save(saves_before,
+                       evidence_path=self.rep_dir / f"info_save_{phase}.txt")
+        if not source.exists():
+            raise EngineError(f"phase {phase}: no {DUMP_NAME} to capture")
         inode = source.stat().st_ino
-        os.rename(source, target)
+        rename_noreplace(source, target)
         if source.exists() or not target.exists():
             raise EngineError(f"phase {phase}: dump rename failed")
         size = target.stat().st_size
@@ -478,12 +607,16 @@ class EngineSession:
         proc = subprocess.run([str(self.check_rdb_bin), str(path)],
                               stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=600)
-        return {"rc": proc.returncode,
-                "tail": proc.stdout[-4000:].decode(errors="replace")}
+        result = {"rc": proc.returncode,
+                  "tail": proc.stdout[-4000:].decode(errors="replace")}
+        if proc.returncode != 0:
+            raise EngineError(
+                f"valkey-check-rdb rc={proc.returncode}: {result['tail']}")
+        return result
 
-    def debug_digest(self):
+    def debug_digest(self, dataset_bytes):
         client = self.connect()
-        client.sock.settimeout(120.0)
+        client.sock.settimeout(digest_timeout_s(dataset_bytes))
         reply = client.cmd("DEBUG", "DIGEST")
         if isinstance(reply, dataset.Err):
             raise EngineError(f"DEBUG DIGEST failed: {reply!r}")
@@ -491,7 +624,13 @@ class EngineSession:
 
     # -- step 23 -------------------------------------------------------
     def verify_dump_with_valkey(self, dump, expected_dbsize, *,
-                                port=None, digest=False, timeout=180.0):
+                                dataset_bytes=None, port=None, digest=False,
+                                timeout=180.0):
+        """Load the dump in a fresh Valkey and check DBSIZE (and digest).
+
+        Its `loading:0` INFO poll is not pinned: only `DBSIZE`/`DEBUG DIGEST`
+        (plain commands) feed record fields, so the poll cannot.
+        """
         if self.valkey_bin is None:
             raise EngineError("no reference Valkey binary")
         dump = Path(dump).resolve()
@@ -530,14 +669,20 @@ class EngineSession:
                     f"verifying Valkey DBSIZE {dbsize!r} != {expected_dbsize}")
             digest_value = None
             if digest:
-                client.sock.settimeout(120.0)
+                if dataset_bytes is None:
+                    raise EngineError(
+                        "a dump digest needs dataset_bytes for its timeout")
+                client.sock.settimeout(digest_timeout_s(dataset_bytes))
                 digest_value = client.cmd("DEBUG", "DIGEST")
                 if isinstance(digest_value, dataset.Err):
                     raise EngineError(f"DEBUG DIGEST failed: {digest_value!r}")
                 digest_value = digest_value.decode()
             client.close()
             client = None
-            os.kill(child.pid, signal.SIGTERM)
+            signalled = child.signal(signal.SIGTERM)
+            if signalled["result"] not in ("signalled", "gone"):
+                raise EngineError(
+                    f"verifying Valkey could not be signalled: {signalled}")
             rc = child.wait(timeout=30.0)
             if rc != 0:
                 raise EngineError(f"verifying Valkey exited rc={rc}")
@@ -557,46 +702,31 @@ class EngineSession:
 
     # -- step 22 -------------------------------------------------------
     def shutdown(self, timeout=60.0):
-        """Stop the engine and classify the exit.
+        """Stop the engine exactly as design §2.2 step 22 says.
 
-        Design §2.2 step 22 is SIGTERM then SIGKILL on timeout.  FerroKV does
-        not install a SIGTERM handler in this engine generation (a bare
-        SIGTERM is a signal death, `rc=-15`), but the frozen table's C29
-        (`expected => returncode == 0`) needs the engine's own clean stop:
-        its `SHUTDOWN NOSAVE` command.  So a live FerroKV connection stops via
-        that command, and every later path is the literal SIGTERM/SIGKILL
-        escalation.  The `method` is recorded for the report.
+        SIGTERM through `Child.signal` (identity re-checked), wait, then
+        SIGKILL on timeout.  Both engines handle SIGTERM, so there is no
+        command-based stop path.
         """
         if self.child is None:
             raise EngineError("shutdown before spawn")
         stop_ns = time.monotonic_ns()
         timed_out = False
         forced_signal = None
-        method = "sigterm"
         client = self.client
         self.client = None
         try:
-            if self.child.alive() and client is not None and \
-                    self.engine.startswith("ferrokv"):
-                method = "shutdown_command"
-                try:
-                    client.cmd("SHUTDOWN", "NOSAVE")
-                except Exception:  # the reply may race the closed socket
-                    pass
+            if self.child.alive():
+                signalled = self.child.signal(signal.SIGTERM)
+                if signalled["result"] not in ("signalled", "gone"):
+                    raise EngineError(
+                        f"engine could not be signalled: {signalled}")
                 try:
                     rc = self.child.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
                     timed_out = True
-                    forced_signal = self._sigterm_then_kill(timeout)
-                    rc = None
-            elif self.child.alive():
-                method = "sigterm"
-                os.kill(self.child.pid, signal.SIGTERM)
-                try:
-                    rc = self.child.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    forced_signal = self._sigterm_then_kill(timeout)
+                    self.child.kill()
+                    forced_signal = int(signal.SIGKILL)
                     rc = None
             else:
                 rc = self.child.proc.returncode
@@ -608,27 +738,15 @@ class EngineSession:
         expected = (not timed_out) and rc == 0
         if forced_signal is not None:
             return {"expected": expected, "returncode": None,
-                    "signal": forced_signal, "method": method,
+                    "signal": forced_signal, "method": "sigterm",
                     "stderr_tail": _tail(self.rep_dir / "engine.log"),
                     "oom_kill_delta": _oom_kill() - self._oom_start}
         return {"expected": expected,
                 "returncode": rc if rc is not None and rc >= 0 else None,
                 "signal": None if rc is None or rc >= 0 else -rc,
-                "method": method,
+                "method": "sigterm",
                 "stderr_tail": _tail(self.rep_dir / "engine.log"),
                 "oom_kill_delta": _oom_kill() - self._oom_start}
-
-    def _sigterm_then_kill(self, timeout):
-        """The SIGKILL escalation; returns the signal that stopped it."""
-        if self.child.alive():
-            try:
-                os.kill(self.child.pid, signal.SIGTERM)
-                self.child.wait(timeout=min(timeout, 5.0))
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        if self.child.alive():
-            self.child.kill()
-        return int(signal.SIGKILL)
 
     def abort(self):
         if self.client is not None:
