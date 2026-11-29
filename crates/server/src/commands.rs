@@ -671,7 +671,16 @@ impl Server {
                     self.log_warning(
                         "Errors trying to shut down the server. Check the logs for more information.",
                     );
+                    // `clear()` leaves a second-SIGINT insist for us to
+                    // consume: Valkey's handler wins and exits 1 even while
+                    // finishShutdown is cancelling the shutdown.
                     self.cancel_signal_shutdown();
+                    if platform::signals::take_immediate_exit() {
+                        self.log_warning("You insist... exiting now.");
+                        self.abort_snapshot_for_shutdown();
+                        self.finish_shutdown();
+                        return Some(1);
+                    }
                     return None;
                 }
                 self.log_warning("Error trying to save the DB. Exit anyway.");
@@ -697,9 +706,11 @@ impl Server {
     }
 
     /// Cancel a shutdown whose final save failed
-    /// (valkey-9.1.2 server.c:cancelShutdown): clear the signal latch and keep
-    /// serving. The active snapshot was already killed before the save, exactly
-    /// as Valkey's `finishShutdown` kills the RDB child before `rdbSave`.
+    /// (valkey-9.1.2 server.c:cancelShutdown): clear the pending signal latch
+    /// and keep serving. The active snapshot was already killed before the
+    /// save, exactly as Valkey's `finishShutdown` kills the RDB child before
+    /// `rdbSave`. A second-SIGINT insist is deliberately left in place for the
+    /// caller (`signals::clear` does not consume it).
     fn cancel_signal_shutdown(&mut self) {
         self.signal_during_load = false;
         platform::signals::clear();

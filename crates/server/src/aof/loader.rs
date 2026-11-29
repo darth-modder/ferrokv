@@ -527,6 +527,14 @@ pub(super) fn load_append_only_files(
         }
     }
 
+    // server.c:serverCron's loading branch: a signal that arrived while the
+    // AOF was loading shuts down with SHUTDOWN_NOSAVE. The load is synchronous,
+    // so remember it here for the event loop that consumes the latch next
+    // (same as the RDB loader).
+    if platform::signals::pending() != 0 {
+        server.signal_during_load = true;
+    }
+
     // stopLoading
     server.loading = false;
     server.restore_stats(saved);

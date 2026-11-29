@@ -52,10 +52,24 @@ pub fn immediate_exit_requested() -> bool {
 }
 
 /// Clears a request that was not acted on (valkey-9.1.2 server.c:cancelShutdown).
+///
+/// A second-SIGINT insist is not part of the cancelled request: in Valkey the
+/// signal handler wins and exits 1 even while `finishShutdown` is cancelling
+/// the shutdown. Leave [`IMMEDIATE_EXIT`] for the caller to consume with
+/// [`take_immediate_exit`], so a SIGINT that lands during the failed save is
+/// not silently dropped.
 pub fn clear() {
-    LAST_SIGNAL.store(0, Ordering::SeqCst);
+    // Clear the "in progress" latch first: a SIGINT that arrives between the
+    // two stores still sees a pending signal (or is recorded as a new pending
+    // request afterwards) and is never lost.
     SHUTDOWN_IN_PROGRESS.store(false, Ordering::SeqCst);
-    IMMEDIATE_EXIT.store(false, Ordering::SeqCst);
+    LAST_SIGNAL.store(0, Ordering::SeqCst);
+}
+
+/// Consumes a second-SIGINT insist. Returns true when an immediate exit was
+/// requested, exactly once.
+pub fn take_immediate_exit() -> bool {
+    IMMEDIATE_EXIT.swap(false, Ordering::SeqCst)
 }
 
 /// Installs the SIGTERM/SIGINT handlers (POSIX) or the console control handler
@@ -132,6 +146,7 @@ mod tests {
 
     fn reset() {
         clear();
+        take_immediate_exit();
     }
 
     #[test]
@@ -170,6 +185,25 @@ mod tests {
         begin_shutdown();
         record(SIGINT);
         assert!(immediate_exit_requested());
+        reset();
+    }
+
+    /// A second SIGINT during a failed final save: the cancel path clears the
+    /// pending request but must leave the insist for the caller to act on.
+    #[test]
+    fn clear_does_not_drop_a_second_sigint_insist() {
+        reset();
+        record(SIGTERM);
+        begin_shutdown();
+        record(SIGINT);
+        clear();
+        assert_eq!(pending(), 0);
+        assert!(
+            immediate_exit_requested(),
+            "clear() must not drop the second-SIGINT insist"
+        );
+        assert!(take_immediate_exit());
+        assert!(!take_immediate_exit());
         reset();
     }
 }
