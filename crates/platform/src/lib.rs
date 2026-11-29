@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+pub mod signals;
+
 use std::io;
 use std::path::Path;
 
