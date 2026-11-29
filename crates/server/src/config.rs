@@ -556,13 +556,11 @@ pub(super) fn memtoull(value: &[u8]) -> Option<u64> {
 }
 
 /// Which shutdown flags a `shutdown-on-sig*` value holds
-/// (config.c:configEnumGetValue with `bitflags`).
+/// (config.c:configEnumGetValue with `bitflags`). The stored value is the
+/// canonical single-space text, so splitting on any whitespace is equivalent.
 pub(super) fn shutdown_flags(value: &[u8]) -> i32 {
     let mut flags = SHUTDOWN_NOFLAGS;
-    for word in value.split(|b| b.is_ascii_whitespace()) {
-        if word.is_empty() {
-            continue;
-        }
+    for word in split_config_args(value) {
         if let Some((_, bit)) = SHUTDOWN_ON_SIG_ENUM
             .iter()
             .find(|(name, _)| eq(word, name.as_bytes()))
@@ -573,19 +571,40 @@ pub(super) fn shutdown_flags(value: &[u8]) -> i32 {
     flags
 }
 
-/// Validate every word of a `shutdown-on-sig*` value and return its canonical
-/// text (config.c:enumConfigSet + `isValidShutdownOnSigFlags`). Used by the
-/// CONFIG SET arm and the `--shutdown-on-sig*` startup flags.
-pub(super) fn canonical_shutdown_flags(value: &[u8]) -> Result<Vec<u8>, String> {
-    let words: Vec<&[u8]> = value
+/// Split a MULTI_ARG_CONFIG value the way `loadServerConfigFromString` does for
+/// a config file / command-line option: `sdssplitargs`, i.e. any ASCII
+/// whitespace separates words and empty words are dropped
+/// (`config.c:loadServerConfigFromString`). Used by the CLI and config-file
+/// (wrapper) paths.
+fn split_config_args(value: &[u8]) -> Vec<&[u8]> {
+    value
         .split(|b| b.is_ascii_whitespace())
         .filter(|word| !word.is_empty())
-        .collect();
-    if words.is_empty() {
+        .collect()
+}
+
+/// Split a MULTI_ARG_CONFIG value the way `configSetCommand` does:
+/// `sdssplitlen(value, " ", 1)` (`config.c:performInterfaceSet`), i.e. literal
+/// single spaces, keeping empty tokens. An empty value has zero tokens because
+/// `sdssplitlen` returns an empty array for length 0.
+fn split_config_set_args(value: &[u8]) -> Vec<&[u8]> {
+    if value.is_empty() {
+        Vec::new()
+    } else {
+        value.split(|b| *b == b' ').collect()
+    }
+}
+
+/// Validate a `shutdown-on-sig*` token list and return its canonical text
+/// (config.c:configEnumGetValue + `isValidShutdownOnSigFlags`).
+fn shutdown_flags_from_tokens(tokens: &[&[u8]]) -> Result<Vec<u8>, String> {
+    // configEnumGetValue: `argc == 0` (and an empty token, which matches no
+    // enum name) is invalid for a bitflags enum.
+    if tokens.is_empty() {
         return Err(shutdown_flags_error());
     }
     let mut flags = SHUTDOWN_NOFLAGS;
-    for word in words {
+    for word in tokens {
         let Some((_, bit)) = SHUTDOWN_ON_SIG_ENUM
             .iter()
             .find(|(name, _)| eq(word, name.as_bytes()))
@@ -598,6 +617,18 @@ pub(super) fn canonical_shutdown_flags(value: &[u8]) -> Result<Vec<u8>, String> 
         return Err("shutdown options SAVE and NOSAVE can't be used simultaneously".to_string());
     }
     Ok(shutdown_flags_text(flags))
+}
+
+/// Canonical `shutdown-on-sig*` text from the CLI/config-file grammar
+/// (`sdssplitargs`: any whitespace, empty words dropped).
+pub(super) fn canonical_shutdown_flags(value: &[u8]) -> Result<Vec<u8>, String> {
+    shutdown_flags_from_tokens(&split_config_args(value))
+}
+
+/// Canonical `shutdown-on-sig*` text from the CONFIG SET grammar
+/// (`sdssplitlen` on literal single spaces, empty tokens kept).
+fn canonical_shutdown_flags_set(value: &[u8]) -> Result<Vec<u8>, String> {
+    shutdown_flags_from_tokens(&split_config_set_args(value))
 }
 
 fn shutdown_flags_error() -> String {
@@ -634,40 +665,104 @@ fn shutdown_flags_text(flags: i32) -> Vec<u8> {
     names
 }
 
-/// Parse `save <seconds> <changes> ...`; `Some([])` is `save ""`
-/// (config.c:setConfigSaveOption). The numbers follow C `strtoll` semantics
-/// (`config.c` calls it directly): a leading `+` and leading zeroes are
-/// accepted, and only a full-token decimal parse is valid.
-pub(super) fn parse_save_points(value: &[u8]) -> Option<Vec<(i64, i64)>> {
-    let words: Vec<&[u8]> = value
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|w| !w.is_empty())
-        .collect();
-    if !words.len().is_multiple_of(2) {
+/// Parse a `save` token list exactly as `config.c:setConfigSaveOption` does:
+/// the token count must be even, every token must be fully consumed by
+/// `strtoll(.., 10)`, seconds must be `>= 1` and changes `>= 0`.
+fn save_points_from_tokens(tokens: &[&[u8]]) -> Option<Vec<(i64, i64)>> {
+    if !tokens.len().is_multiple_of(2) {
         return None;
     }
-    let mut points = Vec::with_capacity(words.len() / 2);
-    for pair in words.chunks(2) {
-        let seconds = strtoll(pair[0])?;
-        let changes = strtoll(pair[1])?;
-        if seconds < 1 || changes < 0 {
+    let mut values = Vec::with_capacity(tokens.len());
+    for (index, token) in tokens.iter().enumerate() {
+        let value = strtoll_full(token)?;
+        if (index & 1 == 0 && value < 1) || (index & 1 == 1 && value < 0) {
             return None;
         }
-        points.push((seconds, changes));
+        values.push(value);
     }
-    Some(points)
+    Some(values.chunks(2).map(|pair| (pair[0], pair[1])).collect())
 }
 
-/// `strtoll(value, &end, 10)` with the caller-required full-token check
-/// (`*end == '\0'`), as `config.c:setConfigSaveOption` uses it.
-fn strtoll(value: &[u8]) -> Option<i64> {
-    std::str::from_utf8(value).ok()?.parse::<i64>().ok()
+/// Parse the canonical/stored `save` text (single spaces); `Some([])` is
+/// `save ""` (config.c:setConfigSaveOption). Used by the signal shutdown path
+/// and the config-file/CLI grammar.
+pub(super) fn parse_save_points(value: &[u8]) -> Option<Vec<(i64, i64)>> {
+    save_points_from_tokens(&split_config_args(value))
 }
 
-/// Canonical `save` text, or an error for an invalid pair list (used by
-/// `--save` and CONFIG SET).
+/// C `strtoll(value, &end, 10)`: skip leading ASCII whitespace, take an
+/// optional sign, then decimal digits. Returns the parsed value and the end
+/// offset. `setConfigSaveOption` ignores `errno`, so an out-of-range value
+/// clamps to `i64::MAX`/`i64::MIN` instead of failing. `None` when no digits
+/// were consumed (C leaves `end` at the start; the caller then rejects because
+/// `*end != '\0'`). The empty token is the exception: C returns 0 with
+/// `end` pointing at its `'\0'`.
+fn strtoll(value: &[u8]) -> Option<(i64, usize)> {
+    let mut index = 0;
+    while index < value.len() && value[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let negative = match value.get(index) {
+        Some(b'+') => {
+            index += 1;
+            false
+        }
+        Some(b'-') => {
+            index += 1;
+            true
+        }
+        _ => false,
+    };
+    let digits_start = index;
+    let mut magnitude: u128 = 0;
+    while index < value.len() && value[index].is_ascii_digit() {
+        magnitude = magnitude
+            .saturating_mul(10)
+            .saturating_add(u128::from(value[index] - b'0'));
+        index += 1;
+    }
+    if index == digits_start {
+        return if value.is_empty() { Some((0, 0)) } else { None };
+    }
+    let limit = if negative {
+        i64::MAX as u128 + 1
+    } else {
+        i64::MAX as u128
+    };
+    let clamped = magnitude.min(limit);
+    let parsed = if negative {
+        if clamped == i64::MAX as u128 + 1 {
+            i64::MIN
+        } else {
+            -(clamped as i64)
+        }
+    } else {
+        clamped as i64
+    };
+    Some((parsed, index))
+}
+
+/// `strtoll` restricted to a token the parser consumed completely
+/// (`*end == '\0'`, the check in `setConfigSaveOption`).
+fn strtoll_full(value: &[u8]) -> Option<i64> {
+    match strtoll(value) {
+        Some((parsed, end)) if end == value.len() => Some(parsed),
+        _ => None,
+    }
+}
+
+/// Canonical `save` text from the config-file/CLI grammar (`sdssplitargs`:
+/// any whitespace, empty words dropped).
 pub(super) fn canonical_save_points(value: &[u8]) -> Result<Vec<u8>, &'static str> {
-    parse_save_points(value)
+    save_points_from_tokens(&split_config_args(value))
+        .map(|points| save_points_text(&points))
+        .ok_or("Invalid save parameters")
+}
+
+/// Canonical `save` text from the CONFIG SET grammar (`sdssplitlen` on literal
+/// single spaces, empty tokens kept).
+fn canonical_save_points_set(value: &[u8]) -> Result<Vec<u8>, &'static str> {
+    save_points_from_tokens(&split_config_set_args(value))
         .map(|points| save_points_text(&points))
         .ok_or("Invalid save parameters")
 }
@@ -733,24 +828,9 @@ impl Server {
 
     // port of valkey-9.1.2 config.c:configSetCommand
     pub(super) fn config_set(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
-        // A MULTI_ARG_CONFIG value is one space-separated argument in the
-        // name/value grammar (`CONFIG SET shutdown-on-sigterm "nosave now"`).
-        // The startup/config-file grammar also accepts the words separately;
-        // accept the same spelling here (`... shutdown-on-sigterm nosave now`)
-        // by folding the trailing words into one value.
-        if a.len() & 1 == 1
-            && a.len() >= 4
-            && lookup(&a[2]).is_some_and(|def| matches!(def.kind, Kind::ShutdownFlags | Kind::Save))
-        {
-            let mut value = Vec::new();
-            for (index, word) in a[3..].iter().enumerate() {
-                if index > 0 {
-                    value.push(b' ');
-                }
-                value.extend_from_slice(word);
-            }
-            return self.config_set(&[a[0].clone(), a[1].clone(), a[2].clone(), value]);
-        }
+        // configSetCommand requires an even number of name/value arguments
+        // (`c->argc & 1`). A MULTI_ARG_CONFIG value is still one argument in
+        // that grammar: `CONFIG SET shutdown-on-sigterm "nosave now"`.
         if a.len() & 1 == 1 {
             return syntax();
         }
@@ -1093,8 +1173,8 @@ impl Server {
             Kind::Notify => keyspace_events_string_to_flags(value)
                 .map(keyspace_events_flags_to_string)
                 .ok_or_else(|| "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.".to_string()),
-            Kind::Save => canonical_save_points(value).map_err(str::to_string),
-            Kind::ShutdownFlags => canonical_shutdown_flags(value),
+            Kind::Save => canonical_save_points_set(value).map_err(str::to_string),
+            Kind::ShutdownFlags => canonical_shutdown_flags_set(value),
         }
     }
 }
@@ -1305,9 +1385,39 @@ mod shutdown_config_tests {
         );
     }
 
+    /// `CONFIG SET` splits a MULTI_ARG value with `sdssplitlen(value, " ", 1)`
+    /// (`config.c:performInterfaceSet`): literal single spaces, empty tokens
+    /// kept. The config-file/CLI path instead uses `sdssplitargs`, which drops
+    /// empty words. This difference is real in Valkey 9.1.2 (verified against
+    /// the reference binary); follow it rather than making the two agree.
+    #[test]
+    fn save_config_set_splits_on_literal_single_spaces() {
+        // Double space -> ["900", "", "1"]: odd token count, rejected.
+        let mut server = Server::new();
+        let reply = set(&mut server, b"save", b"900  1");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("Invalid save parameters"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        // Trailing space -> ["900", ""]: strtoll("") is 0, accepted.
+        assert_eq!(set(&mut server, b"save", b"900 "), b"+OK\r\n");
+        assert_eq!(
+            server.config.get(b"save".as_slice()),
+            Some(&b"900 0".to_vec())
+        );
+        // The config-file/CLI path (sdssplitargs) is the opposite.
+        assert_eq!(canonical_save_points(b"900  1").unwrap(), b"900 1".to_vec());
+        assert_eq!(
+            canonical_save_points(b"900 "),
+            Err("Invalid save parameters")
+        );
+    }
+
     /// valkey-9.1.2 config.c:setConfigSaveOption parses with C `strtoll`
-    /// (base 10), so a leading `+` and leading zeroes are valid. `string2ll`
-    /// (the strict Redis integer parser) rejected both.
+    /// (base 10) and ignores `errno`: a leading `+` and leading zeroes are
+    /// valid, out-of-range values clamp to `LLONG_MAX`/`LLONG_MIN`, `-1` fails
+    /// the `seconds >= 1` check, and only a full-token decimal parse is valid.
     #[test]
     fn save_points_use_strtoll_semantics() {
         assert_eq!(
@@ -1316,45 +1426,78 @@ mod shutdown_config_tests {
         );
         assert_eq!(parse_save_points(b"+0 1"), None);
         assert_eq!(parse_save_points(b"0x10 1"), None);
+        assert_eq!(parse_save_points(b"-1 1"), None);
+        assert_eq!(
+            parse_save_points(b"9223372036854775808 1"),
+            Some(vec![(i64::MAX, 1)])
+        );
+        assert_eq!(parse_save_points(b"-9223372036854775809 1"), None);
         let mut server = Server::new();
         assert_eq!(set(&mut server, b"save", b"+900 1 0900 2"), b"+OK\r\n");
         assert_eq!(
             server.config.get(b"save".as_slice()),
             Some(&b"900 1 900 2".to_vec())
         );
+        assert_eq!(
+            set(&mut server, b"save", b"9223372036854775808 1"),
+            b"+OK\r\n"
+        );
+        let expected = format!("{} 1", i64::MAX).into_bytes();
+        assert_eq!(server.config.get(b"save".as_slice()), Some(&expected));
     }
 
-    /// The space-separated MULTI_ARG_CONFIG spelling
-    /// (`CONFIG SET shutdown-on-sigterm nosave now`) as well as the
-    /// space-separated save point list.
+    /// configSetCommand rejects an odd `argc` with its plain syntax error, so
+    /// the only spelling of a MULTI_ARG value is one quoted argument. The
+    /// odd-argument extension removed in fix2 is not Valkey parity.
     #[test]
-    fn config_set_accepts_multi_arg_shutdown_flags() {
+    fn config_set_requires_one_value_for_multi_arg_configs() {
         let mut server = Server::new();
-        let reply = server.config_set(&[
-            b"CONFIG".to_vec(),
-            b"SET".to_vec(),
-            b"shutdown-on-sigterm".to_vec(),
-            b"nosave".to_vec(),
-            b"now".to_vec(),
-        ]);
-        assert_eq!(reply, b"+OK\r\n");
+        assert_eq!(
+            set(&mut server, b"shutdown-on-sigterm", b"nosave now"),
+            b"+OK\r\n"
+        );
         assert_eq!(
             server.config.get(b"shutdown-on-sigterm".as_slice()),
             Some(&b"nosave now".to_vec())
         );
-        let reply = server.config_set(&[
-            b"CONFIG".to_vec(),
-            b"SET".to_vec(),
-            b"save".to_vec(),
-            b"900".to_vec(),
-            b"1".to_vec(),
-            b"300".to_vec(),
-            b"10".to_vec(),
-        ]);
-        assert_eq!(reply, b"+OK\r\n");
+        assert_eq!(set(&mut server, b"save", b"900 1"), b"+OK\r\n");
         assert_eq!(
             server.config.get(b"save".as_slice()),
-            Some(&b"900 1 300 10".to_vec())
+            Some(&b"900 1".to_vec())
+        );
+        assert_eq!(
+            server.config_set(&[
+                b"CONFIG".to_vec(),
+                b"SET".to_vec(),
+                b"shutdown-on-sigterm".to_vec(),
+                b"nosave".to_vec(),
+                b"now".to_vec(),
+            ]),
+            b"-ERR syntax error\r\n"
+        );
+        assert_eq!(
+            server.config_set(&[
+                b"CONFIG".to_vec(),
+                b"SET".to_vec(),
+                b"save".to_vec(),
+                b"900".to_vec(),
+                b"1".to_vec(),
+            ]),
+            b"-ERR syntax error\r\n"
+        );
+        // The CONFIG SET splitter keeps empty tokens, so extra spaces inside
+        // the quoted value are invalid, exactly like the C enum/save setters.
+        let reply = set(&mut server, b"shutdown-on-sigterm", b"nosave  now");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("must be one of the following"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        let reply = set(&mut server, b"shutdown-on-sigterm", b"nosave ");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("must be one of the following"),
+            "{}",
+            String::from_utf8_lossy(&reply)
         );
     }
 

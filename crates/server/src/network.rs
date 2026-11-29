@@ -396,9 +396,17 @@ pub(super) fn run() -> io::Result<()> {
                 hash_max_listpack_value = Some(value);
             }
             "--save" => {
-                let value = it.next().ok_or_else(|| {
+                let mut value = it.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "save needs a value")
                 })?;
+                while let Some(next) = it.peek() {
+                    if next.starts_with("--") {
+                        break;
+                    }
+                    value.push(' ');
+                    value.push_str(next);
+                    it.next();
+                }
                 save_points = Some(
                     super::config::canonical_save_points(value.as_bytes())
                         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?
@@ -407,8 +415,11 @@ pub(super) fn run() -> io::Result<()> {
             }
             // The MULTI_ARG_CONFIG startup grammar: `--shutdown-on-sigterm
             // "nosave now"` and the word-separated
-            // `--shutdown-on-sigterm nosave now` both work (config.c:
-            // loadServerConfigFromString's MULTI_ARG_CONFIG branch).
+            // `--shutdown-on-sigterm nosave now` both work (server.c's
+            // command-line-to-config-string path and config.c:
+            // loadServerConfigFromString's MULTI_ARG_CONFIG branch). Note this
+            // is not the CONFIG SET grammar: there a MULTI_ARG value is one
+            // quoted argument (config.c:configSetCommand rejects odd argc).
             "--shutdown-on-sigint" | "--shutdown-on-sigterm" => {
                 let mut value = it.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, format!("{a} needs a value"))

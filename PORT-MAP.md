@@ -102,13 +102,16 @@ citations exist yet, so no row is `yes`.)
   `default`) and the event loop performs `prepareForShutdown` with
   `SHUTDOWN_NOFLAGS` semantics. The flags are settable at startup
   (`--shutdown-on-sigterm nosave now`, also through the suite wrapper's
-  config-file path) and by CONFIG SET. A second SIGINT is an immediate exit 1
+  config-file path) and by CONFIG SET (a MULTI_ARG value is one quoted
+  argument, `CONFIG SET shutdown-on-sigterm "nosave now"`, because
+  `configSetCommand` rejects an odd `argc`). A second SIGINT is an immediate exit 1
   after the writer is aborted and joined (Valkey calls `_exit(1)` from the
   handler; FerroKV defers to the next event-loop checkpoint so no temp file or
   writer thread is left behind). **A failed final save follows Valkey**: the
   server logs "Error trying to save the DB, can't exit.", cancels the shutdown
   and keeps serving; `force` still exits 0. A signal that arrived while the
-  startup load was running takes the `SHUTDOWN_NOSAVE` path. `now`/`safe`/
+  startup RDB or AOF load was running takes the `SHUTDOWN_NOSAVE` path.
+  `now`/`safe`/
   `failover` are accepted and inert because FerroKV has no replicas or cluster
   mode. Windows console control events (`SetConsoleCtrlHandler`) map
   Ctrl+C/Ctrl+Break to SIGINT and close/logoff/shutdown to SIGTERM; Windows gives
