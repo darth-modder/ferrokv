@@ -8445,14 +8445,10 @@ mod thread_clone_server_tests {
         }
         HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
         server.start_bgsave().expect("BGSAVE start");
+        wait_scan_done(&mut server);
         let end = Instant::now() + Duration::from_secs(60);
         let dbs = {
             let run = server.snapshot.as_ref().expect("run");
-            let thread = run.thread.as_ref().expect("traversal thread");
-            while !thread.is_scan_done() {
-                assert!(Instant::now() < end, "the scan never finished");
-                std::thread::yield_now();
-            }
             assert!(
                 !run.traversal_done,
                 "precondition: no tick has observed scan-done"
@@ -8480,7 +8476,7 @@ mod thread_clone_server_tests {
         handle.test_hold_writer(false);
         while !handle.is_finished() {
             assert!(Instant::now() < end, "the writer never finished");
-            std::thread::yield_now();
+            std::hint::black_box(());
         }
         assert!(
             !server.snapshot.as_ref().expect("run").traversal_done,
