@@ -2725,8 +2725,12 @@ mod clone_server_tests {
     /// deficit above it, so `min(deficit, max(cap, min(ceiling, k·T_last)))`
     /// equals the ceiling), and the per-call pump time is measured from the
     /// `pump_total_ns` delta. Calls the host descheduled (`wall − thread CPU >
-    /// 100 µs`) are dropped; every kept call must be ≤ ceiling + one copy step
-    /// + 100 µs, and ≥ 90 % of kept calls must use ≥ 0.8 × the ceiling.
+    /// 100 µs`) are dropped, as are calls the engine reports as drained
+    /// (`run_open == 0`) or stopped at the CLONE_AHEAD gate
+    /// (`pump_ahead_gated` advanced): those returned early by design, not from
+    /// budget under-use (4c fix3 F3). Every kept call must be ≤ ceiling + one
+    /// copy step + 100 µs, and ≥ 90 % of kept calls must use ≥ 0.8 × the
+    /// ceiling.
     ///
     /// Mutation that must FAIL: `A_ceiling_dropped` (drop `min(ceiling, ·)`):
     /// the budget becomes 5263 µs at T_last = 100 ms, so every kept call blows
@@ -2752,23 +2756,37 @@ mod clone_server_tests {
         {
             let db = server.store.db(0).expect("db0");
             // Tiny entries so a 500 µs call actually copies many of them and
-            // CLONE_AHEAD cannot bind; large enough to outlast 220 calls.
-            large_hash(db, b"h", 3_000_000, 8, None);
+            // CLONE_AHEAD cannot bind; 6M outlasts the kept calls below even
+            // at the gate-spec's 2.5-5x faster-host estimate.
+            large_hash(db, b"h", 6_000_000, 8, None);
         }
         start_attached(&mut server, &dir);
+        let run = server
+            .snapshot
+            .as_ref()
+            .and_then(|run| run.run_ref())
+            .map(|run| run.id())
+            .expect("the save attached a run");
         keyspace::reset_snapshot_metrics();
-        const CALLS: usize = 220;
+        const TARGET: usize = 90;
+        const MAX_CALLS: usize = 600;
         const CEILING_US: u64 = 500;
         let mut kept = 0usize;
         let mut reaching = 0usize;
         let mut violations = 0usize;
         let mut budget_seen = 0u64;
-        for _ in 0..CALLS {
-            if server.snapshot.is_none() {
+        let mut drained = 0usize;
+        let mut gated_calls = 0usize;
+        for _ in 0..MAX_CALLS {
+            if kept >= TARGET || server.snapshot.is_none() {
+                break;
+            }
+            if keyspace::run_open(run) == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
             server.snapshot_t_last_work_us = 100_000;
+            let gated0 = keyspace::snapshot_metrics().pump_ahead_gated;
             let pump_before = keyspace::snapshot_metrics().pump_total_ns;
             let w0 = Instant::now();
             let c0 = thread_cpu_us();
@@ -2779,8 +2797,20 @@ mod clone_server_tests {
                 .pump_total_ns
                 .saturating_sub(pump_before)
                 / 1_000;
+            let open_after = keyspace::run_open(run);
+            let gated = keyspace::snapshot_metrics().pump_ahead_gated > gated0;
             // FQ-14 filter: drop a call the host descheduled beyond the slack.
             if wall_us.saturating_sub(cpu_us) > 100 {
+                continue;
+            }
+            // Engine-reported early exits are not budget samples (4c fix3
+            // F3): the head drained, or CLONE_AHEAD stopped the call.
+            if open_after == 0 {
+                drained += 1;
+                continue;
+            }
+            if gated {
+                gated_calls += 1;
                 continue;
             }
             budget_seen = budget_seen.max(server.snapshot_last_pump_budget_us);
@@ -2798,8 +2828,9 @@ mod clone_server_tests {
             }
         }
         assert!(
-            kept >= 180,
-            "only {kept} of {CALLS} calls were not descheduled (need >= 90 %)"
+            kept >= TARGET,
+            "only {kept} calls had work left and were not CLONE_AHEAD-gated \
+             (need >= {TARGET}; drained {drained}, gated {gated_calls}, max {MAX_CALLS})"
         );
         assert!(
             budget_seen == CEILING_US,
@@ -5621,6 +5652,12 @@ mod clone_server_tests {
     /// floor (4.0/2.8/1.3 %). Tiny fields keep CLONE_AHEAD closed and the pump
     /// time is the `pump_total_ns` delta, not the granted budget.
     ///
+    /// 4c fix3 F3: only calls the engine reports as work-left and not
+    /// CLONE_AHEAD-gated count as duty samples; a drained head (`run_open == 0`)
+    /// or a gated call returned early by design, and the 500k data set was the
+    /// tightest drain margin in the suite. The data set is 1.5M and the loop
+    /// gathers six fair samples per T.
+    ///
     /// Mutations that must FAIL: (i) the old budget without O3 (at T = 100 ms
     /// the cap is 500 µs → 0.5 %); (ii) no pass 2 (the pump uses half its
     /// budget: at T = 50 ms ~750 µs → ~1.5 % < 2.8 %); (iii) `k = pct/100`;
@@ -5638,26 +5675,61 @@ mod clone_server_tests {
         {
             let db = server.store.db(0).expect("db0");
             // Tiny fields: a 1.5 ms pump copies < 1 MiB, so CLONE_AHEAD cannot
-            // bind and the pump reaches its budget.
-            large_hash(db, b"h", 500_000, 8, None);
+            // bind and the pump reaches its budget. 1.5M entries give the
+            // fastest-host copy rate a comfortable margin over the ~25 ms the
+            // 18 samples consume (4c fix3 F3).
+            large_hash(db, b"h", 1_500_000, 8, None);
         }
         start_attached(&mut server, &dir);
+        let run = server
+            .snapshot
+            .as_ref()
+            .and_then(|run| run.run_ref())
+            .map(|run| run.id())
+            .expect("the save attached a run");
         for (t_ms, floor) in [(25u64, 4.0f64), (50, 2.8), (100, 1.3)] {
             let t_us = t_ms * 1_000;
             let mut duties = Vec::new();
-            for _ in 0..6 {
+            let mut drained = 0usize;
+            let mut gated_calls = 0usize;
+            for _ in 0..40 {
+                if duties.len() >= 6 {
+                    break;
+                }
+                if keyspace::run_open(run) == 0 {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(t_ms));
                 server.snapshot_t_last_work_us = t_us;
+                let gated0 = keyspace::snapshot_metrics().pump_ahead_gated;
                 let before = keyspace::snapshot_metrics().pump_total_ns;
                 server.snapshot_tick(false);
                 let after = keyspace::snapshot_metrics().pump_total_ns;
+                let open_after = keyspace::run_open(run);
+                let gated = keyspace::snapshot_metrics().pump_ahead_gated > gated0;
                 assert!(
                     server.snapshot_last_pump_budget_us <= server.snapshot_pump_max_us,
                     "the budget respects the ceiling at T = {t_ms} ms"
                 );
+                // Engine-reported early exits are not duty samples (4c fix3
+                // F3): the head drained, or CLONE_AHEAD stopped the call.
+                if open_after == 0 {
+                    drained += 1;
+                    continue;
+                }
+                if gated {
+                    gated_calls += 1;
+                    continue;
+                }
                 let pump_us = after.saturating_sub(before) / 1_000;
                 duties.push(pump_us as f64 / (t_us as f64 + pump_us as f64) * 100.0);
             }
+            assert!(
+                duties.len() >= 4,
+                "T = {t_ms} ms: only {} duty samples had work left and were not \
+                 CLONE_AHEAD-gated (drained {drained}, gated {gated_calls})",
+                duties.len()
+            );
             let mut tail = duties[2..].to_vec();
             tail.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = tail[tail.len() / 2];

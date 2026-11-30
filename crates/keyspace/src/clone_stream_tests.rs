@@ -2298,10 +2298,15 @@ fn scheme_c_same_run_cross_db_move_refused_at_start() {
 
 /// 4c-B FQ-14 (release only): the per-call budget assertion uses the thread's
 /// own `CLOCK_THREAD_CPUTIME_ID` bracket, so a descheduled call is excluded
-/// (wall − cpu > 100 µs) instead of failing on host jitter. Over ≥ 200 calls,
-/// at least 90 % must remain and every remaining call must stay within
-/// `budget + copy_step_max + 100 µs` of CPU; one violation fails, with no
-/// retries. With FQ-1's O(dirty) tail the honest tail is ≤ 25 µs.
+/// (wall − cpu > 100 µs) instead of failing on host jitter. A call is also
+/// excluded when the engine reports no work left (the run's `run_open` count
+/// reached 0, i.e. the head drained) or when it ended at the CLONE_AHEAD gate
+/// (`pump_ahead_gated` advanced): those calls legitimately return before the
+/// budget, and counting them made this RED host-dependent (4c fix3 F3).
+/// At least 180 calls with work left and not gated must remain, and every one
+/// must stay within `budget + copy_step_max + 100 µs` of CPU and 90 % of them
+/// reach 0.8 × budget; one violation fails, with no retries. With FQ-1's
+/// O(dirty) tail the honest tail is ≤ 25 µs.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec {
@@ -2332,8 +2337,9 @@ fn pump_call_cpu_bracket_within_budget() {
         let mut h = db.hash_create(b"h");
         // Tiny entries (4c fix round 1 item 5): a step copies many small
         // entries, so CLONE_AHEAD is not driven by one 512 KiB item and the
-        // calls actually reach their budget. 1M entries outlast 200 x 200 µs.
-        for i in 0..1_000_000u32 {
+        // calls actually reach their budget. 2M entries outlast the 180 kept
+        // calls below even when a fast host spends the budget with few calls.
+        for i in 0..2_000_000u32 {
             h.set(format!("f{i:07}").as_bytes(), &[b'v'; 16], -1, false);
         }
     }
@@ -2347,22 +2353,50 @@ fn pump_call_cpu_bracket_within_budget() {
         .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
     reset_snapshot_metrics();
     const BUDGET_US: u64 = 200;
+    const TARGET: usize = 180;
+    // A gated call returns at once without spending work, so a slow writer on
+    // a busy host can turn many of the first 200 calls into gate hits. Loop for
+    // more calls rather than shrink the required sample; a genuinely drained
+    // data set still fails loudly below.
+    const MAX_CALLS: usize = 4_000;
     let mut kept = 0usize;
     let mut reaching = 0usize;
     let mut violations = 0usize;
-    for _ in 0..200 {
+    let mut drained = 0usize;
+    let mut gated_calls = 0usize;
+    for _ in 0..MAX_CALLS {
+        if kept >= TARGET {
+            break;
+        }
         if view::run_open(run.id()) == 0 {
             break;
         }
+        let gated0 = snapshot_metrics().pump_ahead_gated;
         let w0 = Instant::now();
         let c0 = thread_cpu_ns();
         store.snapshot_pump(w0 + Duration::from_micros(BUDGET_US));
         let wall_us = u64::try_from(w0.elapsed().as_micros()).unwrap_or(u64::MAX);
         let cpu_us = thread_cpu_ns().saturating_sub(c0) / 1_000;
+        let open_after = view::run_open(run.id());
+        let gated = snapshot_metrics().pump_ahead_gated > gated0;
         // Exclude a call the host descheduled for more than the slack.
         if wall_us.saturating_sub(cpu_us) > 100 {
             continue;
         }
+        // The engine reports no clone of this run left: the call drained its
+        // work and owed the budget nothing (4c fix3 F3).
+        if open_after == 0 {
+            drained += 1;
+            continue;
+        }
+        // The engine reports the call ended at the CLONE_AHEAD gate: it was
+        // stopped by back-pressure, not by budget under-use (4c fix3 F3).
+        if gated {
+            gated_calls += 1;
+            continue;
+        }
+        // Precondition: work remained (open_after > 0) and the gate did not
+        // bind, so this call is a fair budget sample.
         kept += 1;
         let step_us = snapshot_metrics().copy_step_max_us;
         // FQ-14: on the kept calls the WALL elapsed is within budget + step +
@@ -2377,8 +2411,9 @@ fn pump_call_cpu_bracket_within_budget() {
         }
     }
     assert!(
-        kept >= 180,
-        "only {kept} of 200 pump calls were not descheduled (need >= 90 %)"
+        kept >= TARGET,
+        "only {kept} calls had work left and were not CLONE_AHEAD-gated \
+         (need >= {TARGET}; drained {drained}, gated {gated_calls}, max {MAX_CALLS})"
     );
     assert_eq!(
         violations, 0,
