@@ -25,6 +25,10 @@ pub(super) enum Load {
 }
 
 const AOF_ANNOTATION_LINE_MAX_LEN: usize = 1024;
+/// Commands between `pending()` checks in the synchronous AOF replay. A
+/// pending signal aborts the rest of the load, as Valkey's `whileBlockedCron`
+/// loading branch does; 1024 commands is negligible next to replaying one.
+const SIGNAL_CHECK_INTERVAL: usize = 1024;
 
 pub(super) fn strerror(error: &io::Error) -> String {
     let text = error.to_string();
@@ -308,6 +312,7 @@ pub(super) fn load_single(
     }
 
     let outcome = (|| -> Result<(), Stop> {
+        let mut commands_since_signal_check = 0usize;
         loop {
             // fgets(buf, sizeof(buf), fp)
             let line = match fp.fgets(AOF_ANNOTATION_LINE_MAX_LEN) {
@@ -379,6 +384,15 @@ pub(super) fn load_single(
             let _ = server.process_command(&mut client, Command(argv));
             if load_truncated {
                 valid_up_to = fp.pos;
+            }
+            commands_since_signal_check += 1;
+            if commands_since_signal_check >= SIGNAL_CHECK_INTERVAL {
+                commands_since_signal_check = 0;
+                if platform::signals::pending() != 0 {
+                    // Stop replaying; the caller records the loading NOSAVE
+                    // latch and the event loop exits without saving.
+                    return Err(Stop::Ret(Load::Ok));
+                }
             }
         }
         // This point can only be reached when EOF is reached without errors.
@@ -504,6 +518,9 @@ pub(super) fn load_append_only_files(
         let last_file = index + 1 == files.len();
         let started = Instant::now();
         ret = load_single(directory, name, load_truncated, server);
+        // A pending signal stopped the replay inside `load_single`; do not
+        // start the next file.
+        let signal_stopped = platform::signals::pending() != 0;
         if ret == Load::Ok || (ret == Load::Truncated && last_file) {
             eprintln!(
                 "DB loaded from {} file {name}: {:.3} seconds",
@@ -522,7 +539,7 @@ pub(super) fn load_append_only_files(
             ret = Load::Failed;
             eprintln!("Fatal error: the truncated file is not the last file");
         }
-        if ret == Load::OpenErr || ret == Load::Failed {
+        if signal_stopped || ret == Load::OpenErr || ret == Load::Failed {
             break;
         }
     }

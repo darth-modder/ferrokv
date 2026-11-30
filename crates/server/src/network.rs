@@ -166,7 +166,7 @@ fn process_unblocked_clients(
 pub(super) fn run() -> io::Result<()> {
     // port of valkey-9.1.2 server.c:setupSignalHandlers (installed before the
     // dataset load, like initServer).
-    platform::signals::install()?;
+    platform::signals::install();
     let mut addr: SocketAddr = "127.0.0.1:6379".parse().unwrap();
     let mut aof_options = Options::default();
     let mut appendonly = false;
@@ -179,8 +179,9 @@ pub(super) fn run() -> io::Result<()> {
     let mut snapshot_reader_cpu = None;
     let mut hash_max_listpack_entries: Option<i64> = None;
     let mut hash_max_listpack_value: Option<i64> = None;
-    // `--save "900 1 ..."` / `--save ""` (config.c:setConfigSaveOption).
-    let mut save_points: Option<Vec<u8>> = None;
+    // `--save "900 1 ..."` / `--save ""` (config.c:setConfigSaveOption);
+    // repeated `--save` accumulates, an empty one resets.
+    let mut save_points: Option<Vec<(i64, i64)>> = None;
     // `--shutdown-on-sigint` / `--shutdown-on-sigterm` (config.c:standardConfig).
     let mut shutdown_on_sigint: Option<Vec<u8>> = None;
     let mut shutdown_on_sigterm: Option<Vec<u8>> = None;
@@ -396,22 +397,31 @@ pub(super) fn run() -> io::Result<()> {
                 hash_max_listpack_value = Some(value);
             }
             "--save" => {
-                let mut value = it.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "save needs a value")
-                })?;
-                while let Some(next) = it.peek() {
-                    if next.starts_with("--") {
-                        break;
+                // server.c:7594-7609: `--save` followed by another `--flag`,
+                // or `--save` at the end, is `save ""`; it does not consume
+                // the next flag. Following non-flag words are value
+                // arguments. `setConfigSaveOption` resets on the empty value
+                // and appends otherwise, so repeated `--save` accumulates.
+                let mut words: Vec<String> = Vec::new();
+                if let Some(first) = it.next_if(|next| !next.starts_with("--")) {
+                    words.push(first);
+                    while let Some(next) = it.peek() {
+                        if next.starts_with("--") {
+                            break;
+                        }
+                        words.push(it.next().expect("peeked argument"));
                     }
-                    value.push(' ');
-                    value.push_str(next);
-                    it.next();
                 }
-                save_points = Some(
-                    super::config::canonical_save_points(value.as_bytes())
-                        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?
-                        .to_vec(),
-                );
+                let values: Vec<&[u8]> = words.iter().map(String::as_bytes).collect();
+                let canonical = super::config::canonical_save_points_args(&values)
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+                let points = super::config::parse_save_points(&canonical)
+                    .expect("canonical save points parse");
+                if points.is_empty() {
+                    save_points = Some(Vec::new());
+                } else {
+                    save_points.get_or_insert_with(Vec::new).extend(points);
+                }
             }
             // The MULTI_ARG_CONFIG startup grammar: `--shutdown-on-sigterm
             // "nosave now"` and the word-separated
@@ -459,8 +469,10 @@ pub(super) fn run() -> io::Result<()> {
     server
         .config
         .insert(b"dbfilename".to_vec(), dbfilename.into_bytes());
-    if let Some(value) = save_points {
-        server.config.insert(b"save".to_vec(), value);
+    if let Some(points) = save_points {
+        server
+            .config
+            .insert(b"save".to_vec(), super::config::save_points_text(&points));
     }
     if let Some(value) = shutdown_on_sigint {
         server.config.insert(b"shutdown-on-sigint".to_vec(), value);
@@ -542,6 +554,16 @@ pub(super) fn run() -> io::Result<()> {
         server.aof = Some(Aof::open(&aof_options, &mut server)?);
     } else {
         server.load_startup_rdb()?;
+    }
+    // A signal that arrived during the synchronous load (or stopped it early)
+    // is consumed here: `signal_during_load` forces NOSAVE, and a second SIGINT
+    // is the immediate exit 1. The listener is never started in that case.
+    if platform::signals::pending() != 0 {
+        let sig = platform::signals::pending();
+        let immediate = platform::signals::immediate_exit_requested();
+        if let Some(code) = server.shutdown_on_signal(sig, immediate) {
+            std::process::exit(code);
+        }
     }
     let mut listener = TcpListener::bind(addr)?;
     let mut poll = Poll::new()?;

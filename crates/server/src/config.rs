@@ -578,9 +578,16 @@ pub(super) fn shutdown_flags(value: &[u8]) -> i32 {
 /// (wrapper) paths.
 fn split_config_args(value: &[u8]) -> Vec<&[u8]> {
     value
-        .split(|b| b.is_ascii_whitespace())
+        .split(ascii_isspace)
         .filter(|word| !word.is_empty())
         .collect()
+}
+
+/// C `isspace` for the ASCII range: unlike Rust's `is_ascii_whitespace`, it
+/// also treats vertical tab (`\v`, 0x0B) as whitespace. `sdssplitargs`,
+/// `sdstrim` and `strtoll` all use it.
+fn ascii_isspace(byte: &u8) -> bool {
+    *byte == b'\x0b' || byte.is_ascii_whitespace()
 }
 
 /// Split a MULTI_ARG_CONFIG value the way `configSetCommand` does:
@@ -699,7 +706,7 @@ pub(super) fn parse_save_points(value: &[u8]) -> Option<Vec<(i64, i64)>> {
 /// `end` pointing at its `'\0'`.
 fn strtoll(value: &[u8]) -> Option<(i64, usize)> {
     let mut index = 0;
-    while index < value.len() && value[index].is_ascii_whitespace() {
+    while index < value.len() && ascii_isspace(&value[index]) {
         index += 1;
     }
     let negative = match value.get(index) {
@@ -759,6 +766,22 @@ pub(super) fn canonical_save_points(value: &[u8]) -> Result<Vec<u8>, &'static st
         .ok_or("Invalid save parameters")
 }
 
+/// Canonical `save` text from the command-line/config-file argument vector.
+/// Valkey's `loadServerConfigFromString` re-splits a MULTI_ARG value only when
+/// the line has exactly one value argument (`--save "900 1 300 10"`); with two
+/// or more (`--save "900 1" "300 10"`) each argument is one token, so an
+/// embedded space makes `strtoll` leave a non-terminator and the value is
+/// rejected. An empty vector or a single empty argument is `save ""`.
+pub(super) fn canonical_save_points_args(args: &[&[u8]]) -> Result<Vec<u8>, &'static str> {
+    if args.len() == 1 {
+        canonical_save_points(args[0])
+    } else {
+        save_points_from_tokens(args)
+            .map(|points| save_points_text(&points))
+            .ok_or("Invalid save parameters")
+    }
+}
+
 /// Canonical `save` text from the CONFIG SET grammar (`sdssplitlen` on literal
 /// single spaces, empty tokens kept).
 fn canonical_save_points_set(value: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -767,7 +790,7 @@ fn canonical_save_points_set(value: &[u8]) -> Result<Vec<u8>, &'static str> {
         .ok_or("Invalid save parameters")
 }
 
-fn save_points_text(points: &[(i64, i64)]) -> Vec<u8> {
+pub(super) fn save_points_text(points: &[(i64, i64)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (index, (seconds, changes)) in points.iter().enumerate() {
         if index > 0 {
@@ -1427,6 +1450,17 @@ mod shutdown_config_tests {
         assert_eq!(parse_save_points(b"+0 1"), None);
         assert_eq!(parse_save_points(b"0x10 1"), None);
         assert_eq!(parse_save_points(b"-1 1"), None);
+        // C isspace includes vertical tab; Rust's is_ascii_whitespace does not.
+        // It separates CLI/config-file words and is skipped by strtoll.
+        assert_eq!(parse_save_points(b"900\x0b1"), Some(vec![(900, 1)]));
+        assert_eq!(
+            canonical_save_points(b"900\x0b1").unwrap(),
+            b"900 1".to_vec()
+        );
+        assert_eq!(
+            canonical_save_points_set(b"\x0b900 1").unwrap(),
+            b"900 1".to_vec()
+        );
         assert_eq!(
             parse_save_points(b"9223372036854775808 1"),
             Some(vec![(i64::MAX, 1)])

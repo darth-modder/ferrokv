@@ -518,6 +518,13 @@ impl Server {
         // Key-specific attributes, set by opcodes before the key type.
         let mut expire: Option<i64> = None;
         let now = unix_ms();
+        // A signal during the synchronous load must not wait for the whole
+        // dataset (server.c:whileBlockedCron's loading branch). 1024 keys is
+        // negligible next to the per-key allocation and keeps the reaction
+        // well under the tests' 2 s bound.
+        const SIGNAL_CHECK_INTERVAL: usize = 1024;
+        let mut keys_since_signal_check = 0usize;
+        let mut stopped_for_signal = false;
         loop {
             let code = input.byte()?;
             // Safeguard for unknown foreign opcode interpretations.
@@ -635,8 +642,21 @@ impl Server {
                     }
                     // Reset the state that is key-specific.
                     expire = None;
+                    keys_since_signal_check += 1;
+                    if keys_since_signal_check >= SIGNAL_CHECK_INTERVAL {
+                        keys_since_signal_check = 0;
+                        if platform::signals::pending() != 0 {
+                            stopped_for_signal = true;
+                            break;
+                        }
+                    }
                 }
             }
+        }
+        if stopped_for_signal {
+            // Exit NOSAVE; the event loop consumes the pending latch. Do not
+            // read the trailer/checksum of a deliberately abandoned load.
+            return Ok(stats);
         }
         // Verify the checksum when the version has one (>= 5).
         if version >= 5 {
