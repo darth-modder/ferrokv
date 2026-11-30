@@ -10,6 +10,10 @@ Two entries the design first listed here have moved into gate-spec v7
 always the YAML's (`cells.L3.drain_s_per_gb`).  They are read through the spec
 with the canonical `num()` accessor, so there is exactly one source of truth;
 `drain_timeout_s_per_byte` returns seconds per byte, the canonical SI unit.
+
+r9 adds the R1 timeline budgets (design §2.2).  Every wait and interval used by
+`adr10_rep.py` lives here, so the r8 no-numeric-timeout source guard extends to
+it without exception.
 """
 import hashlib
 from pathlib import Path
@@ -33,6 +37,25 @@ connect_window_s = 2
 # Fixed process-stop budgets: SIGTERM -> wait -> SIGKILL floor.
 engine_stop_timeout_s = 60
 valkey_stop_timeout_s = 30
+
+# r9 R1 rep timeline budgets (design §2.2).  None of these is a gate threshold.
+# Poll cadence for a ready/evidence file a child writes.
+proc_poll_s = 0.01
+# Wait after measure_start + nosave_duration so the BGSAVE send is not early
+# under scheduling jitter (C18 is `send >= measure_start + D`).
+phase_margin_s = 0.05
+# Let the sampler produce a pre-window tick before a write-free BGSAVE (the
+# §1.2F baseline needs a tick before the window start).
+sampler_settle_s = 0.5
+sampler_stop_timeout_s = 30
+control_stop_timeout_s = 30
+loadgen_summary_timeout_s = 120
+bracket_ready_timeout_s = 60
+bracket_stop_timeout_s = 120
+poller_join_timeout_s = 30
+# A save-poller INFO read that times out is a missed poll, not a rig fault;
+# only this many consecutive failures (a dead engine) abort the wait.
+poller_max_consecutive_errors = 50
 
 # FQ-10 / FQ-33: the frozen gate-CLI flags a gate record may not carry.
 FORBIDDEN_GATE_FLAGS = ("--short", "--reps", "--max-configs", "--g15-loads",
@@ -84,4 +107,15 @@ MECHANICS = {
     "save_poll_s": save_poll_s,
     "r1_warmup_s": r1_warmup_s,
     "drain_timeout_s_per_byte": drain_timeout_s_per_byte,
+    "proc_poll_s": _constant(proc_poll_s),
+    "phase_margin_s": _constant(phase_margin_s),
+    "sampler_settle_s": _constant(sampler_settle_s),
+    "sampler_stop_timeout_s": _constant(sampler_stop_timeout_s),
+    "control_stop_timeout_s": _constant(control_stop_timeout_s),
+    "loadgen_summary_timeout_s": _constant(loadgen_summary_timeout_s),
+    "bracket_ready_timeout_s": _constant(bracket_ready_timeout_s),
+    "bracket_stop_timeout_s": _constant(bracket_stop_timeout_s),
+    "poller_join_timeout_s": _constant(poller_join_timeout_s),
+    "poller_max_consecutive_errors": _constant(
+        poller_max_consecutive_errors),
 }
