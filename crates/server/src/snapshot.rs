@@ -8428,8 +8428,8 @@ mod thread_clone_server_tests {
     /// `end_snapshot_run` branch then: only the tick clears each Db's
     /// `thread_snapshot`, so the early branch would leave it set and the next
     /// snapshot start panics at `keyspace/src/lib.rs:1243`. The scan is polled
-    /// WITHOUT a tick, so `traversal_done` stays false while the held writer is
-    /// released, finishes and publishes.
+    /// WITHOUT a tick, so `traversal_done` stays false while the reader is
+    /// stopped, the held writer is released, and it finishes and publishes.
     #[test]
     fn thread_abort_after_writer_finished_without_scan_tick_clears_thread_snapshot() {
         let _serial = serial();
@@ -8459,6 +8459,17 @@ mod thread_clone_server_tests {
             );
             run.dbs.clone()
         };
+        // The reader calls `finish_sink(true)` only once stopped; stopping it is
+        // what lets the held writer finish. Only the tick sets `traversal_done`,
+        // so it stays false: this is the publish-before-tick window.
+        server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .thread
+            .as_ref()
+            .expect("traversal thread")
+            .stop();
         let handle = server
             .snapshot
             .as_ref()
