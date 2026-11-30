@@ -1065,7 +1065,7 @@ mod dismiss_tests {
         let mut db = Db::new();
         let mut n = 0usize;
         // Insert until an expansion is in flight with many buckets still to migrate.
-        while !(db.rehashing() && db.keys.tables[0].len() >= 8192) {
+        while !(db.rehashing() && db.keys.table.tables[0].len() >= 8192) {
             db.set(format!("{n:016x}").as_bytes(), b"v", None);
             n += 1;
             assert!(n < 2_000_000);
@@ -1081,7 +1081,7 @@ mod dismiss_tests {
             for _ in 0..512 {
                 db.keys.rehash_step();
             }
-            if db.rehashing() && db.keys.rehash_idx.is_some_and(|i| i >= 2048) {
+            if db.rehashing() && db.keys.table.rehash_idx.is_some_and(|i| i >= 2048) {
                 mid = true;
                 assert_eq!(count(&db), n);
             }

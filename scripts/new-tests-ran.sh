@@ -474,6 +474,21 @@ tests=(
   thread_bgsave_start_attach_and_clone_done_observability
   real_network_loop_advances_eventloop_metrics
   thread_info_reports_snapshot_retired_bytes_peak
+  # INFO keyspace O(1) fix: release timing, debug lookup counter, avg_ttl sampler.
+  keyspace_info_on_a_million_keys_completes_within_a_millisecond
+  keyspace_info_does_not_lookup_each_key
+  active_expire_updates_the_keyspace_avg_ttl_estimate
+  # INFO keyspace O(1) fix1: exact expire.c blend arithmetic and fold cadence.
+  avg_ttl_blend_truncates_the_whole_sum_like_expire_c
+  avg_ttl_blend_matches_expire_c_for_rising_falling_and_reset
+  avg_ttl_fold_uses_one_batch_per_keys_visit
+  # INFO keyspace O(1) fix2: every INFO section is structurally key-free, and
+  # near-i64::MAX deadlines wrap like C in a debug build.
+  info_sections_touch_no_keys
+  near_i64_max_pxat_batch_wraps_without_panicking
+  # INFO keyspace O(1) fix3: the source guard that all key-table access goes
+  # through the single counted KeyTable wrapper.
+  no_db_method_bypasses_the_key_table_wrapper
   # ADR-0010 (c) 4b fix1b: Fable amendment counters.
   view_pump_calls_are_tick_only_and_wait_calls_separate
   snapshot_pump_calls_are_tick_only_and_wait_calls_separate

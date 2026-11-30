@@ -729,17 +729,55 @@ impl Server {
             sampled += s;
             expired_total += e;
         }
+        // port of valkey-9.1.2 expire.c:activeExpireCycleJob (`int iteration =
+        // 0`, expire.c:219; `iteration++`, expire.c:308): one iteration is a
+        // sampling batch of up to ACTIVE_EXPIRE_CYCLE_KEYS_PER_LOOP (20) keys
+        // (expire.c:122, 322) and the counter is global across the DBs visited
+        // by this cycle call.
+        let mut iteration = 0usize;
         let mut visited_dbs = 0;
         while visited_dbs < DB_COUNT {
             let i = self.expire_db_cursor;
             let (mut db_sampled, mut db_expired, mut buckets) = (0usize, 0usize, 0usize);
+            // port of valkey-9.1.2 expire.c:activeExpireCycle (expireScanData
+            // `ttl_sum`/`ttl_samples` and `update_avg_ttl_times`, expire.c:130-160,
+            // 337-398): accumulate the TTLs of keys not yet expired and fold a
+            // sample into the DB's running avg_ttl estimate (expire.c:52-53).
+            // INFO reads the estimate, so no keyspace walk is needed.
+            let (mut ttl_sum, mut ttl_samples, mut update_avg_ttl_times) = (0i64, 0usize, 0usize);
+            // FerroKV scans one hash bucket per loop turn, while C scans whole
+            // buckets until a batch of `num` (<=20) keys or `num * 10` buckets
+            // is reached (expire.c:334-349). Accumulate the bucket results into
+            // that C batch and close it at 20 keys or when this DB is about to
+            // exit (`!repeat`).
+            let mut batch_sampled = 0usize;
+            let mut batch_had_ttl = false;
             let db_done = loop {
                 if started.elapsed() >= budget {
                     self.expire_time_limit_exit = true;
                     break false;
                 }
+                // port of valkey-9.1.2 expire.c:311-313: at the top of each
+                // do-loop iteration an empty expires index clears avg_ttl and
+                // stops the DB. C increments `iteration` before this check.
+                if self
+                    .store
+                    .db(i as u32)
+                    .expect("database index")
+                    .expire_count()
+                    == 0
+                {
+                    self.store
+                        .db(i as u32)
+                        .expect("database index")
+                        .reset_avg_ttl();
+                    iteration += 1;
+                    // The DB is done for this visit; advance to the next one.
+                    break true;
+                }
                 let mut expired = Vec::new();
                 let sampled_before = db_sampled;
+                let origin_ttl_samples = ttl_samples;
                 self.expire_cursors[i] = self
                     .store
                     .db(i as u32)
@@ -749,10 +787,23 @@ impl Server {
                         if expiry::is_due(deadline, now) {
                             db_expired += 1;
                             expired.push(key.to_vec());
+                        } else {
+                            // Keys yet not expired feed the average (expire.c:154-158).
+                            // C's `ttl_sum` is a `long long` sum, so near-`i64::MAX`
+                            // deadlines wrap instead of panicking in a debug build
+                            // (Opus §6.1).
+                            ttl_sum = ttl_sum.wrapping_add(deadline.wrapping_sub(now));
+                            ttl_samples += 1;
                         }
                     });
                 buckets += 1;
-                sampled += db_sampled - sampled_before;
+                let scanned = db_sampled - sampled_before;
+                batch_sampled += scanned;
+                if ttl_samples > origin_ttl_samples {
+                    // expire.c:354: this batch contributed ttl_samples.
+                    batch_had_ttl = true;
+                }
+                sampled += scanned;
                 expired_total += expired.len();
                 self.expired_keys += expired.len() as u64;
                 // port of valkey-9.1.2 db.c:deleteExpiredKeyAndPropagate in the active
@@ -768,7 +819,31 @@ impl Server {
                 let enough_samples = db_sampled >= 20;
                 let acceptable_stale = enough_samples && db_expired * 4 <= db_sampled;
                 let sample_limit = db_sampled >= 20 || buckets >= 200;
-                if cursor_done || acceptable_stale || sample_limit {
+                let stop = cursor_done || acceptable_stale || sample_limit;
+                // Close the current sampling batch. `stop` is FerroKV's `!repeat`,
+                // so `(iteration & 0xf) == 0 || stop` is the fold point of
+                // expire.c:366-394 with the same factor index:
+                // `update_avg_ttl_times` counts ttl-bearing batches since the
+                // previous fold and is reset only by a fold (expire.c:354, 396).
+                if batch_sampled >= 20 || stop {
+                    iteration += 1;
+                    if batch_had_ttl {
+                        update_avg_ttl_times += 1;
+                    }
+                    batch_sampled = 0;
+                    batch_had_ttl = false;
+                    if ((iteration & 0xf) == 0 || stop) && ttl_samples > 0 {
+                        let sample_avg = ttl_sum / ttl_samples as i64;
+                        self.store
+                            .db(i as u32)
+                            .expect("database index")
+                            .observe_avg_ttl(sample_avg, update_avg_ttl_times);
+                        update_avg_ttl_times = 0;
+                        ttl_sum = 0;
+                        ttl_samples = 0;
+                    }
+                }
+                if stop {
                     break cursor_done;
                 }
             };
@@ -5004,6 +5079,67 @@ mod lazy_expiry_tests {
         );
         server.expire_cycle(true);
         assert!(server.store.db(0).unwrap().get(b"expired").is_none());
+    }
+
+    // RED (cadence): C's `iteration` counts sampling batches of up to
+    // ACTIVE_EXPIRE_CYCLE_KEYS_PER_LOOP keys, not hash buckets, and
+    // `update_avg_ttl_times` increments once per such batch (expire.c:122,
+    // 307-308, 322, 354, 366-394). A single KEYS visit samples one ~20-key
+    // batch here, so the fold uses avg_ttl_factor[0] = 0.98. Counting buckets
+    // instead (the pre-fix behaviour) folds with a much smaller factor.
+    #[test]
+    fn avg_ttl_fold_uses_one_batch_per_keys_visit() {
+        let mut server = Server::new();
+        server.now_ms = 1_000_000;
+        let ttl = 10_000;
+        for i in 0..200u32 {
+            let key = format!("batch:{i}");
+            server
+                .store
+                .db(0)
+                .unwrap()
+                .set(key.as_bytes(), b"v", Some(server.now_ms + ttl));
+        }
+        // A previous estimate below the sample makes the blend "rising"; the
+        // C form and the old product-then-add form differ by one even with the
+        // same factor, so this is a decisive RED on its own.
+        server.store.db(0).unwrap().observe_avg_ttl(6_001, 1);
+
+        server.expire_cycle(true);
+
+        let expected = (ttl as f64 + (6_001 - ttl) as f64 * 0.98) as i64;
+        assert_eq!(
+            server.store.db(0).unwrap().avg_ttl(),
+            expected,
+            "one 20-key batch folds with avg_ttl_factor[0]"
+        );
+    }
+
+    // Opus §6.1: C's `ttl_sum` and the `avg_ttl` blend are `long long`
+    // arithmetic, so deadlines near `i64::MAX` in one sampling batch wrap
+    // instead of trapping. In a debug build the old `+=`/`-` panicked here;
+    // release already wrapped like C. Only the absence of a panic (and that
+    // no key was expired) is asserted; the wrapped estimate is not meaningful.
+    #[test]
+    fn near_i64_max_pxat_batch_wraps_without_panicking() {
+        let mut server = Server::new();
+        server.now_ms = 1_000_000;
+        let pxat = format!("{}", i64::MAX - 1);
+        for i in 0..4u32 {
+            let key = format!("huge:{i}");
+            assert_eq!(
+                server.set(
+                    0,
+                    &args(&[b"SET", key.as_bytes(), b"v", b"PXAT", pxat.as_bytes()])
+                ),
+                simple(b"OK")
+            );
+        }
+        // A non-zero estimate makes the fold take the blend branch, so
+        // `old - sample` wraps too, not just `ttl_sum`.
+        server.store.db(0).unwrap().observe_avg_ttl(i64::MIN, 1);
+        server.expire_cycle(true);
+        assert_eq!(server.store.db(0).unwrap().expire_count(), 4);
     }
 
     #[test]
