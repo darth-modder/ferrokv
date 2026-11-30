@@ -56,6 +56,7 @@ proc = load("adr10_proc")
 evaluation = load("adr10_eval")
 adapters = load("adr10_adapters")
 engine = load("adr10_engine")
+rep = load("adr10_rep")
 
 
 def gate_spec_path():
@@ -6926,6 +6927,65 @@ def test_r8_engine_source_has_no_numeric_timeout_literals():
         "a bare settimeout() argument is left in adr10_engine")
     assert not re.search(r"\.wait\s*\(\s*[0-9]", source), (
         "a bare wait() argument is left in adr10_engine")
+
+
+def test_r9_rep_source_has_no_numeric_timeouts_or_sleeps():
+    source = Path(rep.__file__).read_text()
+    for pattern in (r"time\.sleep\s*\(\s*[0-9]", r"timeout\s*=\s*[0-9]",
+                    r"\.settimeout\s*\(\s*[0-9]",
+                    r"\.wait\s*\(\s*[0-9]"):
+        assert not re.search(pattern, source), (
+            f"a bare numeric timeout/sleep is left in adr10_rep: {pattern}")
+
+
+def test_r9_probe_uses_the_type_command_and_never_wrongtype():
+    sizes = {"hash_field_bytes": 8, "hash_value_bytes": 8,
+             "set_member_bytes": 8}
+    man = {"shape_sizes": sizes,
+           "loadgen_spec": {"keys": ["adr10:set:one"]}}
+    hash_probe = rep.probe_command("hash", man, 1, "tiny")
+    assert hash_probe["cmd"] == "HSET" and hash_probe["reply"] == ":0"
+    set_probe = rep.probe_command("set", man, 1, "tiny")
+    assert set_probe["cmd"] == "SREM" and set_probe["reply"] == ":1"
+    assert b"SREM" in set_probe["raw"] and b"SADD" not in set_probe["raw"]
+    assert b"HSET" not in set_probe["raw"]
+    wide = dict(sizes, set_member_bytes=100)
+    man["shape_sizes"] = wide
+    probe = rep.probe_command("set", man, 1, "100b")
+    assert b"SREM" in probe["raw"]
+    try:
+        rep.probe_command("list", man, 1, "tiny")
+    except rep.RepError:
+        pass
+    else:
+        raise AssertionError("an unknown type got a probe")
+
+
+def test_r9_numeric_info_is_the_closed_counter_map():
+    fields = {"snapshot_clone_done_us": "5",
+              "snapshot_hard_expand_kill_fill_pct": "1.5",
+              "io_threads_active": "0", "valkey_version": "9.1.2"}
+    got = rep._numeric_info(fields)
+    assert got == {"snapshot_clone_done_us": 5,
+                   "snapshot_hard_expand_kill_fill_pct": 1.5}
+    try:
+        rep._numeric_info({"snapshot_clone_done_us": "x"})
+    except rep.RepError:
+        pass
+    else:
+        raise AssertionError("a non-numeric counter was accepted")
+
+
+def test_r9_default_taskset_is_disjoint_and_bracket_is_the_sampler():
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) < 4:
+        return
+    taskset = rep._default_taskset()
+    for a, b in (("engine", "loadgen"), ("sampler", "control"),
+                 ("sampler", "engine"), ("sampler", "loadgen"),
+                 ("control", "engine"), ("control", "loadgen")):
+        assert not (set(taskset[a]) & set(taskset[b])), (a, b)
+    assert sorted(taskset["bracket"]) == sorted(taskset["sampler"])
 
 
 def test_r8_check_rdb_and_valkey_load_timeouts_scale():

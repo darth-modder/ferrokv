@@ -140,29 +140,35 @@ def _timed_rows(rows):
     (never silently re-sorted, which would hide a duplicated or replayed row).
     """
     timed = []
-    previous = None
+    previous_measured = None
     for row in rows:
         if _is_probe(row):
             continue
         missed = _text(row, "tick_missed") == "1"
-        if missed:
-            grid = _text(row, "grid_monotonic_ns")
-            if grid is None or grid == "":
-                raise AdapterError(
-                    "missed row has no grid_monotonic_ns to anchor the grid")
-            text = grid
-        else:
-            text = _text(row, "tick_monotonic_ns")
+        grid_text = _text(row, "grid_monotonic_ns")
+        if grid_text is None or grid_text == "":
+            raise AdapterError("row has no grid_monotonic_ns")
+        try:
+            grid = int(grid_text)
+        except (TypeError, ValueError):
+            raise AdapterError(
+                f"row has a non-integer grid instant: {grid_text!r}")
+        text = grid_text if missed else _text(row, "tick_monotonic_ns")
         try:
             tick = int(text)
         except (TypeError, ValueError):
             raise AdapterError(
-                f"row has a non-integer grid instant: {text!r}")
-        if previous is not None and tick <= previous:
-            raise AdapterError(
-                f"sampler CSV is not monotonic: {tick} after {previous}")
-        previous = tick
-        timed.append((tick, row, missed))
+                f"row has a non-integer sample instant: {text!r}")
+        # A late measured tick (the sampler stalled past the next grid) can be
+        # followed by the missed grids it overran: their grid instants are
+        # legitimately earlier.  Only measured ticks must strictly advance.
+        if not missed:
+            if previous_measured is not None and tick <= previous_measured:
+                raise AdapterError(
+                    f"sampler CSV is not monotonic: {tick} after "
+                    f"{previous_measured}")
+            previous_measured = tick
+        timed.append((tick, row, missed, grid))
     return timed
 
 
@@ -231,7 +237,7 @@ def memory_windows(record, rows):
         stats = _span_stats(spans)
         bound = 0.0
         previous_pd = None
-        for tick, row, was_missed in measured_all:
+        for tick, row, _was_missed, _grid in measured_all:
             pd = _private_dirty(row)
             if previous_pd is not None and start <= tick <= end:
                 growth = max(0, pd - previous_pd)
@@ -304,7 +310,7 @@ def info_rtt_stats(record, rows):
     start = int(_need(window, "start_ns"))
     end = int(_need(window, "end_ns"))
     rtts = []
-    for tick, row, missed in _timed_rows(rows):
+    for tick, row, missed, _grid in _timed_rows(rows):
         if not missed and start <= tick <= end:
             rtts.append(_need_float(row, "info_rtt_ms"))
     stats = _span_stats(rtts)
@@ -355,7 +361,7 @@ def _valkey_csv_problems(name, rows, first0, drain_end, interval_ns):
     """The pinned CSV must show the save transition and cover the window."""
     problems = []
     status = []
-    for tick, row, _missed in _timed_rows(rows):
+    for tick, row, _missed, _grid in _timed_rows(rows):
         value = _text(row, "rdb_bgsave_in_progress")
         if value is None or value == "":
             continue
