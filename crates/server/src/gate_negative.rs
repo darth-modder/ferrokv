@@ -388,6 +388,10 @@ mod tests {
     /// do not count. FQ-8 allows 10 fresh attempts; this box shares its 4 cores
     /// with another worker (load > 4), so the bound is 50 to keep the gate
     /// deterministic while still requiring a genuinely clean spin.
+    ///
+    /// 4c fix3 F2: the latch is Linux-64-bit-only; Windows cannot claim
+    /// `thread_preempt`, so this proof is not applicable there.
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     #[test]
     fn copy_step_spin_raises_copy_step_max_on_cpu() {
         let _serial = serial();
@@ -432,6 +436,10 @@ mod tests {
     /// 4c-B B6: a 3 ms copy-step sleep is a voluntary block, so the latched
     /// `ru_nvcsw` delta is ≥ 1 and most of the wall is off CPU: the proof is
     /// never VOID.
+    ///
+    /// 4c fix3 F2: the latch is Linux-64-bit-only; Windows cannot claim
+    /// `thread_preempt`, so this proof is not applicable there.
+    #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     #[test]
     fn copy_step_sleep_is_never_voidable() {
         let _serial = serial();

@@ -4415,10 +4415,29 @@ mod lazy_expiry_tests {
             "the touch recorded a capture"
         );
         assert!(before.pump_call_max_us > 0, "the pump was recorded");
+        // The latch is written only on Linux 64-bit non-Miri (F2/4c fix3):
+        // Windows cannot claim `thread_preempt`, so the production fields stay
+        // zero even after a forced slow step. Assert the documented per-target
+        // behaviour instead of the Linux one.
+        #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
         assert!(
             before.copy_step_max_pump_wall_us > 0,
             "the latch recorded the forced step"
         );
+        #[cfg(not(all(target_os = "linux", not(miri), target_pointer_width = "64")))]
+        {
+            assert_eq!(
+                before.copy_step_max_pump_wall_us, 0,
+                "off the latch cfg the wall field stays 0 (Windows cannot claim thread_preempt)"
+            );
+            assert_eq!(before.copy_step_max_pump_cpu_us, 0, "latch cpu stays 0");
+            assert_eq!(before.copy_step_max_pump_nvcsw, 0, "latch nvcsw stays 0");
+            assert_eq!(before.copy_step_max_pump_nivcsw, 0, "latch nivcsw stays 0");
+            assert_eq!(
+                before.copy_step_max_unpreempted_us, 0,
+                "latch unpreempted stays 0"
+            );
+        }
         let reply = server.config(&args(&[b"CONFIG", b"RESETSTAT"]));
         assert_eq!(reply, b"+OK\r\n".to_vec());
         assert_eq!(server.snapshot_iter_pump_capture_max_us, 0);
