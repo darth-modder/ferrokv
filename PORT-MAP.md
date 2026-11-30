@@ -110,7 +110,7 @@ citations exist yet, so no row is `yes`.)
   config-file path) and by CONFIG SET (a MULTI_ARG value is one quoted
   argument, `CONFIG SET shutdown-on-sigterm "nosave now"`, because
   `configSetCommand` rejects an odd `argc`). A second SIGINT is an immediate exit 1
-  after the writer is aborted and joined (Valkey calls `_exit(1)` from the
+  after the writer is aborted and joined (Valkey calls `exit(1)` from the
   handler; FerroKV defers to the next event-loop checkpoint so no temp file or
   writer thread is left behind). That insist path skips the AOF join and the
   lazyfree drain, as Valkey's handler does, and the writer's
@@ -124,12 +124,9 @@ citations exist yet, so no row is `yes`.)
   the load early and takes the `SHUTDOWN_NOSAVE` path (a second SIGINT during
   the load is the immediate exit 1). `now`/`safe`/`failover` are accepted and
   inert because FerroKV has no replicas or cluster mode.
-- **`SHUTDOWN` command** (`db.c:shutdownCommand`). With no arguments it saves
-  when save points are configured, using the same decision as the signal path;
-  `SAVE` forces the final save and `NOSAVE` suppresses it. A failed save
-  returns `-ERR Errors trying to SHUTDOWN. Check logs.` and keeps serving (a
-  `force` shutdown still exits). `ABORT` returns "No shutdown in progress."
-  because a signal-requested shutdown is consumed before commands run.
+- **`SHUTDOWN` command** (`db.c:shutdownCommand`): `SHUTDOWN` exits without a
+  final save and ignores its arguments; documented deviation,
+  FU-SHUTDOWN-PARITY.
 - **Windows console control** (`SetConsoleCtrlHandler`): Ctrl+C/Ctrl+Break map
   to SIGINT and let the event loop exit. Close and shutdown map to SIGTERM and
   park the handler thread forever, because Windows ends the process as soon as

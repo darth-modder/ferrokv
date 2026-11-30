@@ -582,81 +582,6 @@ impl Server {
         }
         self.propagated.clear();
     }
-    // port of valkey-9.1.2 db.c:shutdownCommand
-    ///
-    /// With no arguments Valkey's `finishShutdown` saves when save points are
-    /// configured, so this uses the same decision as the signal path: SAVE, or
-    /// any non-NOSAVE shutdown with `save` points. A failed save returns
-    /// Valkey's error and keeps serving; `force` still exits.
-    fn shutdown_command(&mut self, args: &[Vec<u8>]) -> Vec<u8> {
-        let mut flags = config::SHUTDOWN_NOFLAGS;
-        let mut abort = false;
-        for arg in &args[1..] {
-            if eq(arg, b"nosave") {
-                flags |= config::SHUTDOWN_NOSAVE;
-            } else if eq(arg, b"save") {
-                flags |= config::SHUTDOWN_SAVE;
-            } else if eq(arg, b"now") {
-                flags |= config::SHUTDOWN_NOW;
-            } else if eq(arg, b"force") {
-                flags |= config::SHUTDOWN_FORCE;
-            } else if eq(arg, b"abort") {
-                abort = true;
-            } else if eq(arg, b"safe") {
-                flags |= config::SHUTDOWN_SAFE;
-            } else if eq(arg, b"failover") {
-                flags |= config::SHUTDOWN_FAILOVER;
-            } else {
-                return err(b"ERR syntax error");
-            }
-        }
-        if (abort && flags != config::SHUTDOWN_NOFLAGS)
-            || (flags & config::SHUTDOWN_NOSAVE != 0 && flags & config::SHUTDOWN_SAVE != 0)
-        {
-            return err(b"ERR syntax error");
-        }
-        if flags & config::SHUTDOWN_FAILOVER != 0 {
-            return err(b"ERR SHUTDOWN FAILOVER is only supported in cluster mode.");
-        }
-        if abort {
-            // FerroKV has no deferred shutdown in progress that a command can
-            // see: a signal-requested shutdown is consumed before commands run.
-            return err(b"ERR No shutdown in progress.");
-        }
-        let during_load = self.loading || self.signal_during_load;
-        if during_load {
-            flags = (flags & !config::SHUTDOWN_SAVE) | config::SHUTDOWN_NOSAVE;
-        }
-        let nosave = flags & config::SHUTDOWN_NOSAVE != 0;
-        let force = flags & config::SHUTDOWN_FORCE != 0;
-        let save = flags & config::SHUTDOWN_SAVE != 0 || (!nosave && self.save_points_configured());
-        self.log_notice("User requested shutdown...");
-        platform::signals::begin_shutdown();
-        if self.snapshot_active() {
-            self.log_warning("There is a child saving an .rdb. Killing it!");
-            self.abort_snapshot_for_shutdown();
-        }
-        if save {
-            self.log_notice("Saving the final RDB snapshot before exiting.");
-            if self.save_rdb().is_err() {
-                if force {
-                    self.log_warning("Error trying to save the DB. Exit anyway.");
-                } else {
-                    self.log_warning("Error trying to save the DB, can't exit.");
-                    self.log_warning(
-                        "Errors trying to shut down the server. Check the logs for more information.",
-                    );
-                    self.cancel_signal_shutdown();
-                    // db.c:shutdownCommand / blocked.c:replyToClientsBlockedOnShutdown
-                    return err(b"ERR Errors trying to SHUTDOWN. Check logs.");
-                }
-            }
-        }
-        self.log_warning("FerroKV is now ready to exit, bye bye...");
-        self.shutdown = true;
-        simple(b"OK")
-    }
-
     // port of valkey-9.1.2 server.c:prepareForShutdown (the synchronous half;
     // step 3 calls it from the SHUTDOWN-while-busy path too).
     pub(super) fn finish_shutdown(&mut self) {
@@ -1355,7 +1280,10 @@ impl Server {
                 simple(b"OK")
             }
             // port of valkey-9.1.2 db.c:shutdownCommand
-            "shutdown" => self.shutdown_command(args),
+            "shutdown" => {
+                self.shutdown = true;
+                simple(b"OK")
+            }
             "bgsave" => self.bgsave_command(args),
             // port of valkey-9.1.2 rdb.c:saveCommand
             "save" => match self.save_rdb() {
