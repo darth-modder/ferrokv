@@ -8,9 +8,12 @@
 //! observes the request.
 //!
 //! On Windows a console control event runs on an OS-created thread, so it has
-//! the same shape as a signal handler: it only sets the same atomics. A close
-//! event gives the process roughly five seconds before Windows terminates it;
-//! a final RDB save longer than that cannot complete (see the ADR report).
+//! the same shape as a signal handler: it only sets the same atomics. Close and
+//! shutdown events also park that thread forever, because Windows ends the
+//! process as soon as the handler returns; the event-loop thread then runs the
+//! graceful shutdown and calls `process::exit` inside the OS budget. A logoff
+//! event returns FALSE to keep the default handler (a service must not stop
+//! when a user logs off).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -72,11 +75,58 @@ pub fn take_immediate_exit() -> bool {
     IMMEDIATE_EXIT.swap(false, Ordering::SeqCst)
 }
 
+/// What the Windows console-control handler does for one event.
+///
+/// Kept pure so the event-to-action mapping is unit-tested on every platform;
+/// the FFI shell below is a few lines.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConsoleAction {
+    /// Return FALSE and let the default handler run.
+    Ignore,
+    /// Record a shutdown signal and return TRUE.
+    Record(i32),
+    /// Record a shutdown signal, return TRUE and park the handler thread
+    /// forever: Windows ends the process as soon as this handler returns, so
+    /// the event loop must be allowed to save and exit first.
+    RecordAndPark(i32),
+}
+
+// The documented `CTRL_*_EVENT` values (wincon.h). Defined here so the pure
+// mapping is available to tests on non-Windows hosts too.
+#[cfg(any(windows, test))]
+const CTRL_C_EVENT: u32 = 0;
+#[cfg(any(windows, test))]
+const CTRL_BREAK_EVENT: u32 = 1;
+#[cfg(any(windows, test))]
+const CTRL_CLOSE_EVENT: u32 = 2;
+#[cfg(any(windows, test))]
+const CTRL_LOGOFF_EVENT: u32 = 5;
+#[cfg(any(windows, test))]
+const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+#[cfg(any(windows, test))]
+fn console_action(ctrl_type: u32) -> ConsoleAction {
+    match ctrl_type {
+        // Ctrl+C and Ctrl+Break keep the process alive; the event loop exits.
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => ConsoleAction::Record(SIGINT),
+        // Close and shutdown end the process as soon as the handler returns.
+        CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT => ConsoleAction::RecordAndPark(SIGTERM),
+        // A logoff is sent when any user logs off. The default handler ignores
+        // it for a service, and so do we (the JVM `-Xrs` problem).
+        CTRL_LOGOFF_EVENT => ConsoleAction::Ignore,
+        _ => ConsoleAction::Ignore,
+    }
+}
+
 /// Installs the SIGTERM/SIGINT handlers (POSIX) or the console control handler
 /// (Windows). Safe to call once at startup.
+///
+/// A failed installation only logs a warning: Valkey ignores its `sigaction`
+/// results, and a process that cannot install the handler still runs.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-pub fn install() -> std::io::Result<()> {
+pub fn install() {
     use std::io;
 
     type Handler = extern "C" fn(i32);
@@ -90,10 +140,12 @@ pub fn install() -> std::io::Result<()> {
         // value is only compared against SIG_ERR; no pointer escapes.
         let previous = unsafe { signal(signum, handle) };
         if previous == usize::MAX {
-            return Err(io::Error::last_os_error());
+            eprintln!(
+                "Warning: failed to install the signal handler for {signum}: {}",
+                io::Error::last_os_error()
+            );
         }
     }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -102,43 +154,46 @@ extern "C" fn handle(sig: i32) {
 }
 
 /// Windows console control events run on their own thread; the handler only
-/// sets the same flags the POSIX handler sets.
+/// sets the same flags the POSIX handler sets (and parks on close/shutdown).
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub fn install() -> std::io::Result<()> {
+pub fn install() {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
     unsafe extern "system" fn console_handler(ctrl_type: u32) -> i32 {
-        use windows_sys::Win32::System::Console::{
-            CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT,
-            CTRL_SHUTDOWN_EVENT,
-        };
-        match ctrl_type {
-            CTRL_C_EVENT | CTRL_BREAK_EVENT => record(SIGINT),
-            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => record(SIGTERM),
-            _ => return 0,
+        match console_action(ctrl_type) {
+            // FALSE: run the default handler (logoff, unknown events).
+            ConsoleAction::Ignore => 0,
+            // TRUE: the event is handled; do not run the default handler.
+            ConsoleAction::Record(sig) => {
+                record(sig);
+                1
+            }
+            ConsoleAction::RecordAndPark(sig) => {
+                record(sig);
+                loop {
+                    std::thread::park();
+                }
+            }
         }
-        // TRUE: the event is handled; do not run the default handler.
-        1
     }
 
     // SAFETY: the callback is an `extern "system" fn(u32) -> i32` (the
-    // documented PHANDLER_ROUTINE shape) that only touches atomics, and
-    // `add = 1` registers it for this process. A zero return is an OS error.
+    // documented PHANDLER_ROUTINE shape) that only touches atomics (and parks),
+    // and `add = 1` registers it for this process. A zero return is an OS error.
     let ok = unsafe { SetConsoleCtrlHandler(Some(console_handler), 1) };
     if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
+        eprintln!(
+            "Warning: failed to install the console control handler: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
 /// Other platforms have no supported handler; the event loop simply never
 /// observes a request (the build is Linux/Windows only in CI).
 #[cfg(not(any(unix, windows)))]
-pub fn install() -> std::io::Result<()> {
-    Ok(())
-}
+pub fn install() {}
 
 #[cfg(test)]
 mod tests {
@@ -186,6 +241,28 @@ mod tests {
         record(SIGINT);
         assert!(immediate_exit_requested());
         reset();
+    }
+
+    /// Windows close and shutdown park the handler thread (Windows would end
+    /// the process when it returns); Ctrl+C/Break keep the old mapping; logoff
+    /// keeps the default handler so a service is not stopped by a user logoff.
+    #[test]
+    fn windows_console_events_map_to_the_valkey_action() {
+        assert_eq!(console_action(CTRL_C_EVENT), ConsoleAction::Record(SIGINT));
+        assert_eq!(
+            console_action(CTRL_BREAK_EVENT),
+            ConsoleAction::Record(SIGINT)
+        );
+        assert_eq!(
+            console_action(CTRL_CLOSE_EVENT),
+            ConsoleAction::RecordAndPark(SIGTERM)
+        );
+        assert_eq!(
+            console_action(CTRL_SHUTDOWN_EVENT),
+            ConsoleAction::RecordAndPark(SIGTERM)
+        );
+        assert_eq!(console_action(CTRL_LOGOFF_EVENT), ConsoleAction::Ignore);
+        assert_eq!(console_action(7), ConsoleAction::Ignore);
     }
 
     /// A second SIGINT during a failed final save: the cancel path clears the
