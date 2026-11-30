@@ -87,13 +87,18 @@ citations exist yet, so no row is `yes`.)
   the same divergence as above, extended to the tail. Follow-up: "FLUSHDB/
   SWAPDB survive a save".
 - **`save` points** are parsed with Valkey's grammar and CONFIG SET validation
-  (`config.c:setConfigSaveOption`, including `strtoll` semantics: `+900` and
-  `0900` are valid), but FerroKV still has no periodic save scheduler: the
-  points are honoured only by the signal shutdown path (`prepareForShutdown`).
-  **The default `save` stays `""`** where Valkey 9.1.2 defaults to
-  `3600 1 300 100 60 10000` (`config.c`/`valkey.conf`). Adopting Valkey's
-  default without a scheduler would be half-parity: a default-config SIGTERM
-  therefore does **not** write a dump. **FU-SAVE-SCHEDULER** implements
+  (`config.c:setConfigSaveOption`, including `strtoll` semantics: `+900`,
+  `0900` and C `isspace`'s vertical tab are valid), but FerroKV still has no
+  periodic save scheduler: the points are honoured only by the signal shutdown
+  path (`prepareForShutdown`) and the `SHUTDOWN` command. The `--save` CLI
+  follows `server.c:7594-7609` and `config.c`: a repeated `--save` accumulates,
+  an empty `--save ""`, a trailing `--save`, or `--save` followed by another
+  `--flag` resets to `save ""`, and `--save "900 1" "300 10"` is rejected
+  because only a single value argument is re-split (each of several arguments
+  is one `strtoll` token). **The default `save` stays `""`** where Valkey 9.1.2
+  defaults to `3600 1 300 100 60 10000` (`config.c`/`valkey.conf`). Adopting
+  Valkey's default without a scheduler would be half-parity: a default-config
+  SIGTERM therefore does **not** write a dump. **FU-SAVE-SCHEDULER** implements
   `serverCron` saveparams and adopts the Valkey default together. FLUSHALL with
   save params (`db.c:814-818`) is still not ported.
 - **Signal shutdown** (`crates/platform/src/signals.rs`, `crates/server/src/commands.rs`
@@ -107,15 +112,32 @@ citations exist yet, so no row is `yes`.)
   `configSetCommand` rejects an odd `argc`). A second SIGINT is an immediate exit 1
   after the writer is aborted and joined (Valkey calls `_exit(1)` from the
   handler; FerroKV defers to the next event-loop checkpoint so no temp file or
-  writer thread is left behind). **A failed final save follows Valkey**: the
+  writer thread is left behind). That insist path skips the AOF join and the
+  lazyfree drain, as Valkey's handler does, and the writer's
+  `rdb-key-save-delay` sleep is sliced (≤ 10 ms) and abort-aware in both build
+  modes, so the join is bounded. **A failed final save follows Valkey**: the
   server logs "Error trying to save the DB, can't exit.", cancels the shutdown
-  and keeps serving; `force` still exits 0. A signal that arrived while the
-  startup RDB or AOF load was running takes the `SHUTDOWN_NOSAVE` path.
-  `now`/`safe`/
-  `failover` are accepted and inert because FerroKV has no replicas or cluster
-  mode. Windows console control events (`SetConsoleCtrlHandler`) map
-  Ctrl+C/Ctrl+Break to SIGINT and close/logoff/shutdown to SIGTERM; Windows gives
-  a close event roughly five seconds, so a slower final save can be cut short.
+  and keeps serving; `force` still exits 0. If the aborted BGSAVE had already
+  published its dump before the cancel, the normal end block still records
+  LASTSAVE and `rdb_changes_since_last_save`. A signal that arrives while the
+  startup RDB or AOF load is running is checked every 1024 keys/commands, stops
+  the load early and takes the `SHUTDOWN_NOSAVE` path (a second SIGINT during
+  the load is the immediate exit 1). `now`/`safe`/`failover` are accepted and
+  inert because FerroKV has no replicas or cluster mode.
+- **`SHUTDOWN` command** (`db.c:shutdownCommand`). With no arguments it saves
+  when save points are configured, using the same decision as the signal path;
+  `SAVE` forces the final save and `NOSAVE` suppresses it. A failed save
+  returns `-ERR Errors trying to SHUTDOWN. Check logs.` and keeps serving (a
+  `force` shutdown still exits). `ABORT` returns "No shutdown in progress."
+  because a signal-requested shutdown is consumed before commands run.
+- **Windows console control** (`SetConsoleCtrlHandler`): Ctrl+C/Ctrl+Break map
+  to SIGINT and let the event loop exit. Close and shutdown map to SIGTERM and
+  park the handler thread forever, because Windows ends the process as soon as
+  the handler returns; the event loop then saves and calls `process::exit`
+  inside the OS budget (a save longer than that budget is still cut short, and
+  orphaned temp files/unflushed AOF bytes are possible). Logoff returns FALSE,
+  keeping the default handler so a service is not stopped by a user logoff. A
+  failed handler install logs a warning and does not stop startup.
 - **Quicklist node and header sizes.** A FerroKV node is 32 bytes and the header 48 (`sz` is 32
   bits), where Valkey's are 40 and 40. `MEMORY USAGE` of a list still reports what
   `objectComputeSize` gives in Valkey (Valkey's struct sizes and the reference build's jemalloc

@@ -13,7 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -27,6 +27,20 @@ struct Server {
     port: u16,
     dir: PathBuf,
     log: Option<PathBuf>,
+}
+
+/// A fresh per-run directory: pid and wall-clock nanoseconds make a repeated
+/// pid (or a parallel run) collide neither with an earlier run's files nor its
+/// leftover `dump.rdb` directory. `Drop` removes exactly this directory.
+fn unique_dir(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "ferrokv-sigterm-{name}-{}-{nanos}",
+        std::process::id()
+    ))
 }
 
 impl Server {
@@ -76,8 +90,7 @@ impl Server {
         wait_ready: bool,
         prepare: impl Fn(&Path) -> std::io::Result<()>,
     ) -> Self {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("ferrokv-sigterm-{name}-{}", std::process::id()));
+        let dir = unique_dir(name);
         for _ in 0..10 {
             std::fs::create_dir_all(&dir).unwrap();
             prepare(&dir).unwrap();
@@ -122,8 +135,7 @@ impl Server {
     /// Valkey suite uses. This exercises startup directives read from a file
     /// (the wrapper forwards only the names in its TAKEN set).
     fn start_from_config(name: &str, options: &[(&str, &str)]) -> Self {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("ferrokv-sigterm-{name}-{}", std::process::id()));
+        let dir = unique_dir(name);
         let wrapper = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../testkit/valkey-suite/ferro-server-wrapper.py");
         for _ in 0..10 {
@@ -377,6 +389,9 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Only this run's own directory (hash_rdb.rs precedent); never a glob
+        // or the shared temp parent.
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -478,6 +493,11 @@ fn config_set(server: &Server, name: &str, value: &str) -> Vec<u8> {
     client.cmd(&[b"CONFIG", b"SET", name.as_bytes(), value.as_bytes()])
 }
 
+fn config_get(server: &Server, name: &str) -> Vec<u8> {
+    let mut client = server.client();
+    client.cmd(&[b"CONFIG", b"GET", name.as_bytes()])
+}
+
 #[test]
 fn sigterm_with_empty_save_exits_zero_without_a_dump() {
     let mut server = Server::start("nosave", &["--save", ""]);
@@ -515,7 +535,7 @@ fn sigterm_with_save_points_writes_a_dump_and_exits_zero() {
 
 #[test]
 fn sigterm_during_bgsave_aborts_cleanly_and_leaves_no_temp() {
-    let mut server = Server::start("bgsave", &["--save", ""]);
+    let mut server = Server::start_with_log("bgsave", &["--save", ""]);
     server.set_keys(20);
     // The delay is per 64 KiB chunk, so 4 MiB in many records keeps the
     // BGSAVE open for many chunks instead of the ~100 ms a handful of tiny
@@ -525,7 +545,7 @@ fn sigterm_during_bgsave_aborts_cleanly_and_leaves_no_temp() {
         let mut client = server.client();
         assert_eq!(client.cmd(&[b"SAVE"]), b"+OK\r\n");
     }
-    let before = std::fs::read(server.dump()).unwrap();
+    let before = server.dump_inode();
     assert_eq!(
         config_set(&server, "rdb-key-save-delay", "100000"),
         b"+OK\r\n"
@@ -544,14 +564,59 @@ fn sigterm_during_bgsave_aborts_cleanly_and_leaves_no_temp() {
         "SIGTERM must exit 0 (got {status:?})"
     );
     assert!(
+        server
+            .log_text()
+            .contains("There is a child saving an .rdb. Killing it!"),
+        "shutdown must log that it killed the active BGSAVE: {}",
+        server.log_text()
+    );
+    assert!(
         server.temp_files().is_empty(),
         "the aborted writer left a temp file: {:?}",
         server.temp_files()
     );
     assert_eq!(
-        std::fs::read(server.dump()).unwrap(),
+        server.dump_inode(),
         before,
-        "the aborted BGSAVE must not replace the existing dump"
+        "the aborted BGSAVE must not replace the existing dump (same inode)"
+    );
+}
+
+/// S1: `rdb-key-save-delay` is 10 s per chunk, the Valkey Tcl value. The
+/// writer's sleep is sliced, so SIGTERM is noticed within one slice and the
+/// writer join finishes well under 2 s; an unbounded sleep used to hold this
+/// for the full 10 s.
+#[test]
+fn sigterm_during_bgsave_with_a_long_delay_exits_within_two_seconds() {
+    let mut server = Server::start("bgsave-long-delay", &["--save", ""]);
+    server.set_many_values(256, &vec![b'x'; 16 * 1024]);
+    assert_eq!(
+        config_set(&server, "rdb-key-save-delay", "10000000"),
+        b"+OK\r\n"
+    );
+    {
+        let mut client = server.client();
+        assert_eq!(client.cmd(&[b"BGSAVE"]), b"+Background saving started\r\n");
+    }
+    assert!(server.wait_for_temp(), "BGSAVE did not create a temp file");
+
+    let started = Instant::now();
+    server.signal(SIGTERM);
+    let status = server.wait_exit(Duration::from_secs(2));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "SIGTERM must exit 0 (got {status:?})"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a 10 s per-chunk delay must not hold shutdown (took {:?})",
+        started.elapsed()
+    );
+    assert!(
+        server.temp_files().is_empty(),
+        "the aborted writer left a temp file: {:?}",
+        server.temp_files()
     );
 }
 
@@ -661,6 +726,68 @@ fn a_save_failure_on_signal_keeps_serving_and_a_later_sigterm_exits() {
     );
 }
 
+/// S3: a BGSAVE is active when SIGTERM arrives, the final save then fails (the
+/// destination is a directory) and the shutdown is cancelled. The server keeps
+/// serving, a later BGSAVE succeeds, and INFO reports a consistent completed
+/// save rather than a phantom in-progress or failed one.
+#[test]
+fn bgsave_at_signal_time_then_a_failed_final_save_keeps_serving_and_info_consistent() {
+    let mut server = Server::start_with_log("bgsave-savefail", &["--save", "1 1"]);
+    server.set_many_values(256, &vec![b'x'; 16 * 1024]);
+    assert_eq!(
+        config_set(&server, "rdb-key-save-delay", "100000"),
+        b"+OK\r\n"
+    );
+    {
+        let mut client = server.client();
+        assert_eq!(client.cmd(&[b"BGSAVE"]), b"+Background saving started\r\n");
+    }
+    assert!(server.wait_for_temp(), "BGSAVE did not create a temp file");
+    // The final save cannot replace this directory (the active BGSAVE's temp
+    // file is unaffected).
+    std::fs::create_dir(server.dump()).unwrap();
+
+    server.signal(SIGTERM);
+    assert!(
+        server.wait_for_log("Error trying to save the DB, can't exit."),
+        "the failed final save must cancel the shutdown: {}",
+        server.log_text()
+    );
+    assert!(
+        server.alive(),
+        "a failed final save after an active BGSAVE must not exit"
+    );
+    assert!(
+        server.ping(),
+        "the server must keep serving after the cancel"
+    );
+    assert!(
+        server.temp_files().is_empty(),
+        "the aborted BGSAVE left a temp file: {:?}",
+        server.temp_files()
+    );
+
+    std::fs::remove_dir(server.dump()).unwrap();
+    assert_eq!(config_set(&server, "rdb-key-save-delay", "0"), b"+OK\r\n");
+    {
+        let mut client = server.client();
+        assert_eq!(client.cmd(&[b"BGSAVE"]), b"+Background saving started\r\n");
+    }
+    assert!(
+        server.wait_for(|server| {
+            if !server.dump().is_file() {
+                return false;
+            }
+            let mut client = server.client();
+            let info =
+                String::from_utf8_lossy(&client.cmd(&[b"INFO", b"persistence"])).into_owned();
+            info.contains("rdb_bgsave_in_progress:0") && info.contains("rdb_last_bgsave_status:ok")
+        }),
+        "a later BGSAVE must finish and INFO must report ok: {}",
+        server.log_text()
+    );
+}
+
 #[test]
 fn a_save_failure_on_signal_with_force_exits_zero() {
     let mut server = Server::start("saveforce", &["--save", "1 1"]);
@@ -680,6 +807,56 @@ fn a_save_failure_on_signal_with_force_exits_zero() {
         "force must exit 0 even when the save fails (got {status:?})"
     );
     assert!(server.temp_files().is_empty(), "no temp file may be left");
+}
+
+/// S4: repeated `--save` accumulates, exactly as reading the same option from
+/// repeated config lines does (only the first resets the list).
+#[test]
+fn save_cli_accumulates_repeated_values() {
+    let server = Server::start("cli-save-repeat", &["--save", "900 1", "--save", "300 10"]);
+    let reply = String::from_utf8_lossy(&config_get(&server, "save")).into_owned();
+    assert!(
+        reply.contains("900 1 300 10"),
+        "repeated --save must accumulate: {reply:?}"
+    );
+}
+
+/// S4: `--save` followed by another flag, and a trailing `--save`, both mean
+/// `save ""` (server.c:7594-7609); the following flag is not consumed.
+#[test]
+fn save_cli_following_flag_or_end_is_an_empty_save() {
+    let empty = b"*2\r\n$4\r\nsave\r\n$0\r\n\r\n".to_vec();
+    let server = Server::start("cli-save-flag", &["--save", "--appendonly", "yes"]);
+    assert_eq!(
+        config_get(&server, "save"),
+        empty,
+        r#"--save followed by --appendonly must reset to save """#
+    );
+
+    let server = Server::start("cli-save-end", &["--save"]);
+    assert_eq!(
+        config_get(&server, "save"),
+        empty,
+        r#"--save at the end must reset to save """#
+    );
+}
+
+/// S4: with more than one value argument Valkey does not re-split each
+/// argument, so `--save "900 1" "300 10"` is rejected by `strtoll`.
+#[test]
+fn save_cli_rejects_two_value_arguments() {
+    let mut server = Server::build(
+        "cli-save-reject",
+        &["--save", "900 1", "300 10"],
+        None,
+        false,
+        false,
+    );
+    let status = server.wait_exit(Duration::from_secs(3));
+    assert!(
+        !status.success(),
+        "--save with two space-containing arguments must be rejected (got {status:?})"
+    );
 }
 
 #[test]
@@ -762,14 +939,81 @@ fn ready_to_exit_is_logged_at_warning_level() {
     );
 }
 
+/// S5: `SHUTDOWN` with no arguments saves when save points are configured,
+/// and honours NOSAVE.
+#[test]
+fn shutdown_command_saves_when_save_points_are_configured() {
+    let mut server = Server::start("shutdown-cmd", &["--save", "1 1"]);
+    server.set_keys(5);
+    {
+        let mut client = server.client();
+        assert_eq!(client.cmd(&[b"SHUTDOWN"]), b"+OK\r\n");
+    }
+    let status = server.wait_exit(Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0), "SHUTDOWN must exit 0");
+    assert!(
+        server.dump().is_file(),
+        "SHUTDOWN with save points must write the final dump"
+    );
+
+    let mut server = Server::start("shutdown-cmd-nosave", &["--save", "1 1"]);
+    server.set_keys(5);
+    {
+        let mut client = server.client();
+        assert_eq!(client.cmd(&[b"SHUTDOWN", b"NOSAVE"]), b"+OK\r\n");
+    }
+    let status = server.wait_exit(Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0), "SHUTDOWN NOSAVE must exit 0");
+    assert!(
+        !server.dump().exists(),
+        "SHUTDOWN NOSAVE must not write a dump"
+    );
+}
+
+/// S5: a failed save returns Valkey's SHUTDOWN error and keeps the server
+/// serving; a later SHUTDOWN after the destination is fixed exits 0.
+#[test]
+fn shutdown_command_save_failure_returns_the_valkey_error_and_keeps_serving() {
+    let mut server = Server::start_with_log("shutdown-cmd-fail", &["--save", "1 1"]);
+    server.set_keys(5);
+    std::fs::create_dir(server.dump()).unwrap();
+    {
+        let mut client = server.client();
+        assert_eq!(
+            client.cmd(&[b"SHUTDOWN"]),
+            b"-ERR Errors trying to SHUTDOWN. Check logs.\r\n"
+        );
+    }
+    assert!(server.alive(), "a failed SHUTDOWN must not exit");
+    assert!(server.ping(), "the server must keep serving");
+    assert_eq!(server.get_value("k0"), b"$1\r\nv\r\n");
+    assert!(
+        server
+            .log_text()
+            .contains("Error trying to save the DB, can't exit."),
+        "the failed SHUTDOWN must log Valkey's error: {}",
+        server.log_text()
+    );
+
+    std::fs::remove_dir(server.dump()).unwrap();
+    {
+        let mut client = server.client();
+        assert_eq!(client.cmd(&[b"SHUTDOWN"]), b"+OK\r\n");
+    }
+    let status = server.wait_exit(Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0), "the retried SHUTDOWN must exit 0");
+    assert!(server.dump().is_file(), "the retried SHUTDOWN must save");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn sigterm_during_startup_load_takes_the_nosave_path() {
     // A large dump makes the synchronous startup load long enough to signal
-    // while it is running. With save points configured, the only way this
-    // SIGTERM exits 0 without replacing dump.rdb is the loading NOSAVE path
-    // (server.c:prepareForShutdown).
-    let dump = giant_dump(500_000);
+    // while it is running; 2M keys take well over the 2 s bound when loaded to
+    // completion, so a prompt exit proves the load stopped early. With save
+    // points configured, the only way this SIGTERM exits 0 without replacing
+    // dump.rdb is the loading NOSAVE path (server.c:prepareForShutdown).
+    let dump = giant_dump(2_000_000);
     let mut server = Server::start_with_dump("loadsig", &["--save", "1 1"], &dump);
     let pid = server.child.id();
     assert!(
@@ -782,7 +1026,7 @@ fn sigterm_during_startup_load_takes_the_nosave_path() {
     );
     let before = server.dump_inode();
     server.signal(SIGTERM);
-    let status = server.wait_exit(Duration::from_secs(120));
+    let status = server.wait_exit(Duration::from_secs(2));
     assert_eq!(
         status.code(),
         Some(0),
@@ -800,12 +1044,14 @@ fn sigterm_during_startup_load_takes_the_nosave_path() {
     );
 }
 
-/// Submit SIGINT while a slow final save that will fail is still running. The
-/// failed-save branch must act on the insist (exit 1), not clear it. This is
-/// the end-to-end counterpart of the platform test that a cancel keeps the
+/// Submit SIGINT while a slow final save is still running; the destination is
+/// a directory, so a save that ran to completion would fail on the rename. The
+/// insist aborts the writer before that rename (the same path as the plain
+/// insist test), exits 1 and leaves the destination untouched. This is the
+/// end-to-end counterpart of the platform test that a cancel keeps the
 /// second-SIGINT flag.
 #[test]
-fn a_second_sigint_during_a_failed_save_exits_one() {
+fn a_second_sigint_during_a_slow_final_save_exits_one_without_waiting() {
     let mut server = Server::start_with_log("savefail-insist", &["--save", "1 1"]);
     server.set_many_values(2048, &vec![b'x'; 16 * 1024]);
     assert_eq!(
@@ -844,10 +1090,10 @@ fn a_second_sigint_during_a_failed_save_exits_one() {
 #[cfg(target_os = "linux")]
 #[test]
 fn sigterm_during_aof_startup_load_takes_the_nosave_path() {
-    // 500k complete SET commands (~15 MiB) keep the replay open long enough for
-    // the /proc open-file probe to see it and deliver SIGTERM, without making
-    // the release suite spend tens of seconds replaying a larger file.
-    let aof = giant_aof(500_000);
+    // 2M complete SET commands (~60 MiB) keep the replay open long enough for
+    // the /proc open-file probe to see it and deliver SIGTERM; loading them all
+    // takes well over 2 s, so a prompt exit proves the replay stopped early.
+    let aof = giant_aof(2_000_000);
     let mut server =
         Server::start_with_aof("aofload", &["--appendonly", "yes", "--save", "1 1"], &aof);
     let pid = server.child.id();
@@ -864,7 +1110,7 @@ fn sigterm_during_aof_startup_load_takes_the_nosave_path() {
         "the startup load never opened the AOF increment file"
     );
     server.signal(SIGTERM);
-    let status = server.wait_exit(Duration::from_secs(120));
+    let status = server.wait_exit(Duration::from_secs(2));
     assert_eq!(
         status.code(),
         Some(0),
@@ -879,4 +1125,46 @@ fn sigterm_during_aof_startup_load_takes_the_nosave_path() {
         server.temp_files().is_empty(),
         "the AOF loading NOSAVE path must not create a temp file"
     );
+}
+
+/// S2: a second SIGINT while the startup load is still running is the insist
+/// case and exits 1 promptly, rather than finishing the load first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_sigint_during_startup_load_exits_one() {
+    // Two same-type signals can coalesce if the target does not run between
+    // them, so retry a few times; each failed attempt exits promptly on the
+    // first signal.
+    for attempt in 0..10 {
+        let dump = giant_dump(2_000_000);
+        let mut server =
+            Server::start_with_dump(&format!("loadinsist{attempt}"), &["--save", "1 1"], &dump);
+        let pid = server.child.id();
+        assert!(
+            wait_for_signal_handlers(pid),
+            "the server did not install the SIGTERM/SIGINT handlers"
+        );
+        assert!(
+            wait_for_open_dump(pid, &server.dump()),
+            "the startup load never opened the dump"
+        );
+        // SAFETY: `kill` takes this live child's pid and valid signal numbers;
+        // the child is reaped by `wait_exit` or `Drop`. The second call may
+        // race a fast exit, so its result is intentionally ignored.
+        unsafe {
+            kill(pid as i32, SIGINT);
+            kill(pid as i32, SIGINT);
+        }
+        let status = server.wait_exit(Duration::from_secs(5));
+        if status.code() == Some(1) {
+            assert_eq!(status.signal(), None);
+            return;
+        }
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "an attempt must exit 0 or 1 (got {status:?})"
+        );
+    }
+    panic!("a second SIGINT during the load never took the insist path");
 }
