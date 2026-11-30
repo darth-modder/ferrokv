@@ -35,7 +35,7 @@ citations exist yet, so no row is `yes`.)
 | `object.c` | `tryObjectEncoding`, `getObjectLength`, `objectCommand`, `objectComputeSize`, `memoryCommand`, `getSharedObject` | port | `crates/server/src/commands.rs` | no |
 | `util.c` | `string2ll`, `string2ull`, `string2ld`, `ll2string`, `ull2string`, `d2string`, `ld2string`, `stringmatchlen` | port | `crates/server/src/main.rs`, `crates/resp/src/lib.rs` | no |
 | `networking.c` | inline/multibulk parsing rules, `processInlineBuffer`, `processMultibulkBuffer`, `addReply*`, client input/output buffer limits, `CLIENT`, `AE_BARRIER`/client flags | port rules + redesign loop | `crates/resp/src/lib.rs`, `crates/server/src/network.rs`, `crates/server/src/commands.rs` | partly |
-| `server.c` | `serverCron`, `databasesCron`, `beforeSleep`, `processCommand`, `call`, `initServer` (cron/beforeSleep pieces) | port pieces + redesign loop | `crates/server/src/network.rs`, `crates/server/src/commands.rs` | partly |
+| `server.c` | `serverCron`, `databasesCron`, `beforeSleep`, `processCommand`, `call`, `initServer` (cron/beforeSleep pieces); `setupSignalHandlers`, `sigShutdownHandler`, `prepareForShutdown`, `finishShutdown` | port pieces + redesign loop | `crates/server/src/network.rs`, `crates/server/src/commands.rs`, `crates/platform/src/signals.rs` | partly |
 | `aof.c` | `feedAppendOnlyFile`, `flushAppendOnlyFile`, `loadAppendOnlyFiles`, `rewriteAppendOnlyFile`, propagated forms | adapt (port forms, redesign background rewrite/fsync) | `crates/server/src/commands.rs`, `crates/server/src/propagation.rs` | no |
 | `rdb.c` | string `DUMP`/`RESTORE` encodings, `rdbSaveLen`/`rdbLoadLen`, integer/LZF encodings, CRC64 trailer, `verifyDumpPayload`; P0-6c: `rdbSaveRawString`, `rdbSaveAuxField`, `rdbSaveKeyValuePair`, `rdbSaveRio`, `bgsaveCommand`, `saveCommand` | adapt (port format, redesign background save) | `crates/server/src/main.rs`, `crates/server/src/commands.rs`, `crates/server/src/snapshot.rs`, `crates/keyspace/src/snapshot_stream.rs` | partly (P0-6c functions cited) |
 | `lzf_c.c` | `lzf_compress`, `lzf_compress_core` | port (byte-exact) | `crates/server/src/main.rs` | partly |
@@ -87,8 +87,69 @@ citations exist yet, so no row is `yes`.)
   before the Db operation so it leaves `lastbgsave_status` unchanged. This is
   the same divergence as above, extended to the tail. Follow-up: "FLUSHDB/
   SWAPDB survive a save".
-- **FLUSHALL with save params** saves synchronously in Valkey (`db.c:814-818`). FerroKV has
-  no `save` configuration yet, so this is not ported (P1, with the `save` config).
+- **`io-threads`** (`config.c:standardConfig`, `crates/server/src/config.rs`,
+  `crates/server/src/network.rs`). FerroKV has no I/O threads, so its real
+  I/O-thread count is 1. `CONFIG GET io-threads` (and globs such as `io-*`)
+  reports `1`; `CONFIG SET io-threads <anything>` is refused with Valkey's
+  immutable-config text (`can't set immutable config`); the CLI accepts
+  `--io-threads 1` and refuses `2..256` at startup with
+  `FerroKV has no I/O threads; io-threads must be 1`. Out-of-range or
+  unparseable values keep Valkey's `argument must be between 1 and 256
+  inclusive` / `argument couldn't be parsed into an integer` wording. This is
+  a deliberate deviation: Valkey 9.1.2 marks the entry `DEBUG_CONFIG |
+  MODIFIABLE_CONFIG` with range 1-256 and can change the count at runtime;
+  FerroKV treats it as immutable and accepts only the truthful value 1 rather
+  than silently claiming threads it does not have.
+- **`save` points** are parsed with Valkey's grammar and CONFIG SET validation
+  (`config.c:setConfigSaveOption`, including `strtoll` semantics: `+900`,
+  `0900` and C `isspace`'s vertical tab are valid), but FerroKV still has no
+  periodic save scheduler: the points are honoured only by the signal shutdown
+  path (`prepareForShutdown`); the `SHUTDOWN` command ignores them (see the
+  `SHUTDOWN` deviation below, FU-SHUTDOWN-PARITY). The `--save` CLI
+  follows `server.c:7594-7609` and `config.c`: a repeated `--save` accumulates,
+  an empty `--save ""`, a trailing `--save`, or `--save` followed by another
+  `--flag` resets to `save ""`, and `--save "900 1" "300 10"` is rejected
+  because only a single value argument is re-split (each of several arguments
+  is one `strtoll` token). **The default `save` stays `""`** where Valkey 9.1.2
+  defaults to `3600 1 300 100 60 10000` (`config.c`/`valkey.conf`). Adopting
+  Valkey's default without a scheduler would be half-parity: a default-config
+  SIGTERM therefore does **not** write a dump. **FU-SAVE-SCHEDULER** implements
+  `serverCron` saveparams and adopts the Valkey default together. FLUSHALL with
+  save params (`db.c:814-818`) is still not ported.
+- **Signal shutdown** (`crates/platform/src/signals.rs`, `crates/server/src/commands.rs`
+  `shutdown_on_signal`). `SIGTERM`/`SIGINT` set `shutdown_on_sigterm`/
+  `shutdown-on-sigint` flags (`default|save|nosave|now|force|safe|failover`, default
+  `default`) and the event loop performs `prepareForShutdown` with
+  `SHUTDOWN_NOFLAGS` semantics. The flags are settable at startup
+  (`--shutdown-on-sigterm nosave now`, also through the suite wrapper's
+  config-file path) and by CONFIG SET (a MULTI_ARG value is one quoted
+  argument, `CONFIG SET shutdown-on-sigterm "nosave now"`, because
+  `configSetCommand` rejects an odd `argc`). A second SIGINT is an immediate exit 1
+  after the writer is aborted and joined (Valkey calls `exit(1)` from the
+  handler; FerroKV defers to the next event-loop checkpoint so no temp file or
+  writer thread is left behind). That insist path skips the AOF join and the
+  lazyfree drain, as Valkey's handler does, and the writer's
+  `rdb-key-save-delay` sleep is sliced (≤ 10 ms) and abort-aware in both build
+  modes, so the join is bounded. **A failed final save follows Valkey**: the
+  server logs "Error trying to save the DB, can't exit.", cancels the shutdown
+  and keeps serving; `force` still exits 0. If the aborted BGSAVE had already
+  published its dump before the cancel, the normal end block still records
+  LASTSAVE and `rdb_changes_since_last_save`. A signal that arrives while the
+  startup RDB or AOF load is running is checked every 1024 keys/commands, stops
+  the load early and takes the `SHUTDOWN_NOSAVE` path (a second SIGINT during
+  the load is the immediate exit 1). `now`/`safe`/`failover` are accepted and
+  inert because FerroKV has no replicas or cluster mode.
+- **`SHUTDOWN` command** (`db.c:shutdownCommand`): `SHUTDOWN` exits without a
+  final save and ignores its arguments; documented deviation,
+  FU-SHUTDOWN-PARITY.
+- **Windows console control** (`SetConsoleCtrlHandler`): Ctrl+C/Ctrl+Break map
+  to SIGINT and let the event loop exit. Close and shutdown map to SIGTERM and
+  park the handler thread forever, because Windows ends the process as soon as
+  the handler returns; the event loop then saves and calls `process::exit`
+  inside the OS budget (a save longer than that budget is still cut short, and
+  orphaned temp files/unflushed AOF bytes are possible). Logoff returns FALSE,
+  keeping the default handler so a service is not stopped by a user logoff. A
+  failed handler install logs a warning and does not stop startup.
 - **Quicklist node and header sizes.** A FerroKV node is 32 bytes and the header 48 (`sz` is 32
   bits), where Valkey's are 40 and 40. `MEMORY USAGE` of a list still reports what
   `objectComputeSize` gives in Valkey (Valkey's struct sizes and the reference build's jemalloc

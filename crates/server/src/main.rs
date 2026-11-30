@@ -220,6 +220,12 @@ struct Server {
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
     aof: Option<aof::Aof>,
     loading: bool,
+    /// A shutdown signal was pending when the startup load finished. Valkey
+    /// forces `SHUTDOWN_NOSAVE` for a signal during loading
+    /// (server.c:prepareForShutdown); the load itself is synchronous here, so
+    /// the fact is recorded at the end of the load and consumed by the event
+    /// loop.
+    signal_during_load: bool,
     snapshot: Option<snapshot::SnapshotRun>,
     /// Test-only: a clone of the last ended attached run's counters, kept after
     /// `snapshot` is taken so a test can assert the final `bytes == 0 && pin == 0`

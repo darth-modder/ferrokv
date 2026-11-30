@@ -2457,6 +2457,23 @@ pub fn test_reset_parked_before_rename() {
     PARKED_BEFORE_RENAME.store(false, Ordering::SeqCst);
 }
 
+/// `rdb-key-save-delay` sleep in slices of at most 10 ms, stopping as soon as
+/// the writer is aborted or has failed. Valkey's Tcl tests set this to 10 s per
+/// chunk; an unbounded sleep would hold a SIGTERM (and its writer join) for
+/// that long, and a second SIGINT could not break it.
+fn sleep_abortable(shared: &Shared, delay_us: u64) {
+    const SLICE_US: u64 = 10_000;
+    let mut remaining = delay_us;
+    while remaining > 0 {
+        if shared.is_aborted() || shared.is_failed() {
+            return;
+        }
+        let slice = remaining.min(SLICE_US);
+        std::thread::sleep(std::time::Duration::from_micros(slice));
+        remaining -= slice;
+    }
+}
+
 fn write_loop(
     file: File,
     temp: &Path,
@@ -2597,7 +2614,7 @@ fn write_loop_inner(
             }
             let delay = WRITER_CHUNK_DELAY_US.load(Ordering::Relaxed);
             if delay > 0 {
-                std::thread::sleep(std::time::Duration::from_micros(delay));
+                sleep_abortable(shared, delay);
             }
             if let Err(e) = out.reclaim_if_due() {
                 drop(out);

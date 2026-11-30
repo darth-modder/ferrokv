@@ -164,6 +164,9 @@ fn process_unblocked_clients(
 }
 
 pub(super) fn run() -> io::Result<()> {
+    // port of valkey-9.1.2 server.c:setupSignalHandlers (installed before the
+    // dataset load, like initServer).
+    platform::signals::install();
     let mut addr: SocketAddr = "127.0.0.1:6379".parse().unwrap();
     let mut aof_options = Options::default();
     let mut appendonly = false;
@@ -176,7 +179,18 @@ pub(super) fn run() -> io::Result<()> {
     let mut snapshot_reader_cpu = None;
     let mut hash_max_listpack_entries: Option<i64> = None;
     let mut hash_max_listpack_value: Option<i64> = None;
-    let mut it = std::env::args().skip(1);
+    // `--io-threads N` (config.c:standardConfig). FerroKV has no I/O threads:
+    // only the truthful count 1 is accepted. Values outside Valkey's 1..=256
+    // keep Valkey's parse/range wording; an in-range value above 1 is refused
+    // because it could not be honoured.
+    let mut io_threads: Option<Vec<u8>> = None;
+    // `--save "900 1 ..."` / `--save ""` (config.c:setConfigSaveOption);
+    // repeated `--save` accumulates, an empty one resets.
+    let mut save_points: Option<Vec<(i64, i64)>> = None;
+    // `--shutdown-on-sigint` / `--shutdown-on-sigterm` (config.c:standardConfig).
+    let mut shutdown_on_sigint: Option<Vec<u8>> = None;
+    let mut shutdown_on_sigterm: Option<Vec<u8>> = None;
+    let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--bind" => {
@@ -387,6 +401,87 @@ pub(super) fn run() -> io::Result<()> {
                 };
                 hash_max_listpack_value = Some(value);
             }
+            "--io-threads" => {
+                let Some(raw) = it.next() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "io-threads needs a value",
+                    ));
+                };
+                let Some(value) = super::string2ll(raw.as_bytes()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "argument couldn't be parsed into an integer",
+                    ));
+                };
+                if !(1..=256).contains(&value) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "argument must be between 1 and 256 inclusive",
+                    ));
+                }
+                if value != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "FerroKV has no I/O threads; io-threads must be 1",
+                    ));
+                }
+                io_threads = Some(value.to_string().into_bytes());
+            }
+            "--save" => {
+                // server.c:7594-7609: `--save` followed by another `--flag`,
+                // or `--save` at the end, is `save ""`; it does not consume
+                // the next flag. Following non-flag words are value
+                // arguments. `setConfigSaveOption` resets on the empty value
+                // and appends otherwise, so repeated `--save` accumulates.
+                let mut words: Vec<String> = Vec::new();
+                if let Some(first) = it.next_if(|next| !next.starts_with("--")) {
+                    words.push(first);
+                    while let Some(next) = it.peek() {
+                        if next.starts_with("--") {
+                            break;
+                        }
+                        words.push(it.next().expect("peeked argument"));
+                    }
+                }
+                let values: Vec<&[u8]> = words.iter().map(String::as_bytes).collect();
+                let canonical = super::config::canonical_save_points_args(&values)
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+                let points = super::config::parse_save_points(&canonical)
+                    .expect("canonical save points parse");
+                if points.is_empty() {
+                    save_points = Some(Vec::new());
+                } else {
+                    save_points.get_or_insert_with(Vec::new).extend(points);
+                }
+            }
+            // The MULTI_ARG_CONFIG startup grammar: `--shutdown-on-sigterm
+            // "nosave now"` and the word-separated
+            // `--shutdown-on-sigterm nosave now` both work (server.c's
+            // command-line-to-config-string path and config.c:
+            // loadServerConfigFromString's MULTI_ARG_CONFIG branch). Note this
+            // is not the CONFIG SET grammar: there a MULTI_ARG value is one
+            // quoted argument (config.c:configSetCommand rejects odd argc).
+            "--shutdown-on-sigint" | "--shutdown-on-sigterm" => {
+                let mut value = it.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("{a} needs a value"))
+                })?;
+                while let Some(next) = it.peek() {
+                    if next.starts_with("--") {
+                        break;
+                    }
+                    value.push(' ');
+                    value.push_str(next);
+                    it.next();
+                }
+                let canonical = super::config::canonical_shutdown_flags(value.as_bytes())
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+                if a == "--shutdown-on-sigint" {
+                    shutdown_on_sigint = Some(canonical);
+                } else {
+                    shutdown_on_sigterm = Some(canonical);
+                }
+            }
             _ => {}
         }
     }
@@ -406,6 +501,20 @@ pub(super) fn run() -> io::Result<()> {
     server
         .config
         .insert(b"dbfilename".to_vec(), dbfilename.into_bytes());
+    if let Some(points) = save_points {
+        server
+            .config
+            .insert(b"save".to_vec(), super::config::save_points_text(&points));
+    }
+    if let Some(value) = io_threads {
+        server.config.insert(b"io-threads".to_vec(), value);
+    }
+    if let Some(value) = shutdown_on_sigint {
+        server.config.insert(b"shutdown-on-sigint".to_vec(), value);
+    }
+    if let Some(value) = shutdown_on_sigterm {
+        server.config.insert(b"shutdown-on-sigterm".to_vec(), value);
+    }
     server.snapshot_slice_us = snapshot_slice_us;
     server.config.insert(
         b"snapshot-slice-us".to_vec(),
@@ -481,6 +590,16 @@ pub(super) fn run() -> io::Result<()> {
     } else {
         server.load_startup_rdb()?;
     }
+    // A signal that arrived during the synchronous load (or stopped it early)
+    // is consumed here: `signal_during_load` forces NOSAVE, and a second SIGINT
+    // is the immediate exit 1. The listener is never started in that case.
+    if platform::signals::pending() != 0 {
+        let sig = platform::signals::pending();
+        let immediate = platform::signals::immediate_exit_requested();
+        if let Some(code) = server.shutdown_on_signal(sig, immediate) {
+            std::process::exit(code);
+        }
+    }
     let mut listener = TcpListener::bind(addr)?;
     let mut poll = Poll::new()?;
     poll.registry()
@@ -488,6 +607,18 @@ pub(super) fn run() -> io::Result<()> {
     let mut events = Events::with_capacity(1024);
     let mut client_interests = HashMap::new();
     loop {
+        // port of valkey-9.1.2 server.c:serverCron's `shutdown_asap` check: the
+        // handler only set a flag; the shutdown itself happens here, on the
+        // event-loop thread, so it can save and join the snapshot writer.
+        if platform::signals::pending() != 0 {
+            let sig = platform::signals::pending();
+            let immediate = platform::signals::immediate_exit_requested();
+            // `None` means a failed final save cancelled the shutdown
+            // (server.c:finishShutdown's `error:` path): keep serving.
+            if let Some(code) = server.shutdown_on_signal(sig, immediate) {
+                std::process::exit(code);
+            }
+        }
         let mut poll_timeout = if server.snapshot_steps_inline() {
             Duration::ZERO
         } else if server.snapshot_active() {
@@ -501,7 +632,13 @@ pub(super) fn run() -> io::Result<()> {
             let wait = (deadline - crate::unix_ms() + 1).max(0) as u64;
             poll_timeout = poll_timeout.min(Duration::from_millis(wait));
         }
-        poll.poll(&mut events, Some(poll_timeout))?;
+        match poll.poll(&mut events, Some(poll_timeout)) {
+            Ok(()) => {}
+            // `poll(2)` is never restarted after a signal handler runs, so a
+            // SIGTERM/SIGINT surfaces as EINTR. The loop head consumes it.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
         // ADR-0010 (c) 4b: the iteration's active time starts when poll
         // returns (Valkey's `afterSleep` sets `server.el_start` there), so the
         // poll wait is excluded. `snapshot_tick` reads the previous iteration's

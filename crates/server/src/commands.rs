@@ -138,6 +138,7 @@ impl Server {
             skip_checksum_validation: false,
             config: HashMap::from([
                 (b"databases".to_vec(), b"16".to_vec()),
+                (b"io-threads".to_vec(), b"1".to_vec()),
                 (b"hz".to_vec(), b"10".to_vec()),
                 (b"proto-max-bulk-len".to_vec(), b"536870912".to_vec()),
                 (b"maxmemory".to_vec(), b"0".to_vec()),
@@ -185,11 +186,14 @@ impl Server {
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"list-compress-depth".to_vec(), b"0".to_vec()),
                 (b"save".to_vec(), Vec::new()),
+                (b"shutdown-on-sigint".to_vec(), b"default".to_vec()),
+                (b"shutdown-on-sigterm".to_vec(), b"default".to_vec()),
                 (b"zset-max-listpack-entries".to_vec(), b"128".to_vec()),
             ]),
             fixture_types: HashMap::new(),
             aof: None,
             loading: false,
+            signal_during_load: false,
             snapshot: None,
             #[cfg(test)]
             snapshot_last_run_counters: None,
@@ -609,7 +613,138 @@ impl Server {
         // event loop itself runs no more commands after this.
         keyspace::lazyfree::shutdown();
     }
-    // Offset-tagged release: a reply produced now depends on every AOF byte
+
+    /// Perform a signal-requested shutdown with `prepareForShutdown`
+    /// semantics (`SHUTDOWN_NOFLAGS` unless `shutdown-on-sig*` asks
+    /// otherwise) and return the process exit code. valkey-9.1.2
+    /// server.c:serverCron calls `prepareForShutdown` from the cron context
+    /// for exactly this reason: the handler itself only sets `shutdown_asap`.
+    // port of valkey-9.1.2 server.c:prepareForShutdown
+    pub(super) fn shutdown_on_signal(&mut self, sig: i32, immediate: bool) -> Option<i32> {
+        let name = if sig == platform::signals::SIGINT {
+            "SIGINT"
+        } else {
+            "SIGTERM"
+        };
+        // server.c:prepareForShutdown forces NOSAVE when the server is loading;
+        // the loading is synchronous here, so the signal may have arrived
+        // before the load finished and be consumed just after it.
+        let during_load = self.loading || self.signal_during_load;
+        self.signal_during_load = false;
+        if during_load {
+            self.log_warning("Received shutdown signal during loading, scheduling shutdown.");
+        } else {
+            self.log_warning(&format!("Received {name} scheduling shutdown..."));
+        }
+        if immediate {
+            // valkey-9.1.2 server.c:sigShutdownHandler: the second SIGINT
+            // exits without persisting. Abort and join the (now abort-aware)
+            // writer so no temp file or torn dump is left behind, but do not
+            // wait for the AOF join or drain the lazyfree queue: Valkey exits
+            // from the handler, and a large queued free must not delay it.
+            self.log_warning("You insist... exiting now.");
+            self.abort_snapshot_for_shutdown();
+            return Some(1);
+        }
+        platform::signals::begin_shutdown();
+        let flags = self.signal_shutdown_flags(sig, during_load);
+        self.log_notice("User requested shutdown...");
+        if self.snapshot_active() {
+            self.log_warning("There is a child saving an .rdb. Killing it!");
+            self.abort_snapshot_for_shutdown();
+        }
+        let nosave = flags & config::SHUTDOWN_NOSAVE != 0;
+        let force = flags & config::SHUTDOWN_FORCE != 0;
+        let save = flags & config::SHUTDOWN_SAVE != 0 || (!nosave && self.save_points_configured());
+        if save {
+            self.log_notice("Saving the final RDB snapshot before exiting.");
+            if self.save_rdb().is_err() {
+                if platform::signals::immediate_exit_requested() {
+                    self.log_warning("You insist... exiting now.");
+                    self.abort_snapshot_for_shutdown();
+                    return Some(1);
+                }
+                if !force {
+                    // server.c:finishShutdown's `error:` path: log, cancel the
+                    // shutdown and keep serving. Nothing irreversible (AOF
+                    // shutdown, lazyfree drain) may have run before the save.
+                    self.log_warning("Error trying to save the DB, can't exit.");
+                    self.log_warning(
+                        "Errors trying to shut down the server. Check the logs for more information.",
+                    );
+                    // `clear()` leaves a second-SIGINT insist for us to
+                    // consume: Valkey's handler wins and exits 1 even while
+                    // finishShutdown is cancelling the shutdown.
+                    self.cancel_signal_shutdown();
+                    if platform::signals::take_immediate_exit() {
+                        self.log_warning("You insist... exiting now.");
+                        self.abort_snapshot_for_shutdown();
+                        return Some(1);
+                    }
+                    return None;
+                }
+                self.log_warning("Error trying to save the DB. Exit anyway.");
+            } else if platform::signals::immediate_exit_requested() {
+                // A second SIGINT that lands after the save completed but
+                // before process::exit must still be exit 1 (Valkey exits
+                // from the handler). Abort only: skip the AOF join and drain.
+                self.log_warning("You insist... exiting now.");
+                self.abort_snapshot_for_shutdown();
+                return Some(1);
+            }
+        }
+        self.log_warning("FerroKV is now ready to exit, bye bye...");
+        self.finish_shutdown();
+        // Re-check after the final cleanup: the window between save_rdb
+        // returning Ok and process::exit is the racy one the review called out.
+        if platform::signals::immediate_exit_requested() {
+            self.log_warning("You insist... exiting now.");
+            return Some(1);
+        }
+        Some(0)
+    }
+
+    /// Cancel a shutdown whose final save failed
+    /// (valkey-9.1.2 server.c:cancelShutdown): clear the pending signal latch
+    /// and keep serving. The active snapshot was already killed before the
+    /// save, exactly as Valkey's `finishShutdown` kills the RDB child before
+    /// `rdbSave`. A second-SIGINT insist is deliberately left in place for the
+    /// caller (`signals::clear` does not consume it).
+    fn cancel_signal_shutdown(&mut self) {
+        self.signal_during_load = false;
+        platform::signals::clear();
+    }
+
+    /// `shutdown-on-sigint`/`shutdown-on-sigterm` for `sig`; while loading (or
+    /// if the signal arrived during the load), force `SHUTDOWN_NOSAVE`
+    /// (server.c:prepareForShutdown).
+    fn signal_shutdown_flags(&self, sig: i32, during_load: bool) -> i32 {
+        let name: &[u8] = if sig == platform::signals::SIGINT {
+            b"shutdown-on-sigint"
+        } else {
+            b"shutdown-on-sigterm"
+        };
+        let mut flags = self
+            .config
+            .get(name)
+            .map_or(config::SHUTDOWN_NOFLAGS, |value| {
+                config::shutdown_flags(value)
+            });
+        if during_load {
+            flags = (flags & !config::SHUTDOWN_SAVE) | config::SHUTDOWN_NOSAVE;
+        }
+        flags
+    }
+
+    /// Whether the `save` config holds at least one save point
+    /// (`server.saveparamslen > 0`).
+    fn save_points_configured(&self) -> bool {
+        self.config.get(b"save".as_slice()).is_some_and(|value| {
+            config::parse_save_points(value).is_some_and(|points| !points.is_empty())
+        })
+    }
+
+    /// Offset-tagged release: a reply produced now depends on every AOF byte
     // fed so far and is released when the durable offset reaches the tag.
     pub(super) fn reply_tag(&self) -> u64 {
         self.aof.as_ref().map_or(0, aof::Aof::reply_tag)
@@ -4044,6 +4179,13 @@ impl Server {
         NOTICE_LOG.with(|log| log.borrow_mut().push(message.to_string()));
         let level = self.config.get(b"loglevel".as_slice());
         if !level.is_some_and(|v| eq(v, b"warning") || eq(v, b"nothing")) {
+            eprintln!("{}:M {}", std::process::id(), message);
+        }
+    }
+    /// `serverLog(LL_WARNING, ...)`: printed unless `loglevel` is `nothing`.
+    fn log_warning(&self, message: &str) {
+        let level = self.config.get(b"loglevel".as_slice());
+        if !level.is_some_and(|v| eq(v, b"nothing")) {
             eprintln!("{}:M {}", std::process::id(), message);
         }
     }
