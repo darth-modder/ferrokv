@@ -90,7 +90,8 @@ citations exist yet, so no row is `yes`.)
   (`config.c:setConfigSaveOption`, including `strtoll` semantics: `+900`,
   `0900` and C `isspace`'s vertical tab are valid), but FerroKV still has no
   periodic save scheduler: the points are honoured only by the signal shutdown
-  path (`prepareForShutdown`) and the `SHUTDOWN` command. The `--save` CLI
+  path (`prepareForShutdown`); the `SHUTDOWN` command ignores them (see the
+  `SHUTDOWN` deviation below, FU-SHUTDOWN-PARITY). The `--save` CLI
   follows `server.c:7594-7609` and `config.c`: a repeated `--save` accumulates,
   an empty `--save ""`, a trailing `--save`, or `--save` followed by another
   `--flag` resets to `save ""`, and `--save "900 1" "300 10"` is rejected
