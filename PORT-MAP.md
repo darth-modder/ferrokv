@@ -86,6 +86,19 @@ citations exist yet, so no row is `yes`.)
   before the Db operation so it leaves `lastbgsave_status` unchanged. This is
   the same divergence as above, extended to the tail. Follow-up: "FLUSHDB/
   SWAPDB survive a save".
+- **`io-threads`** (`config.c:standardConfig`, `crates/server/src/config.rs`,
+  `crates/server/src/network.rs`). FerroKV has no I/O threads, so its real
+  I/O-thread count is 1. `CONFIG GET io-threads` (and globs such as `io-*`)
+  reports `1`; `CONFIG SET io-threads <anything>` is refused with Valkey's
+  immutable-config text (`can't set immutable config`); the CLI accepts
+  `--io-threads 1` and refuses `2..256` at startup with
+  `FerroKV has no I/O threads; io-threads must be 1`. Out-of-range or
+  unparseable values keep Valkey's `argument must be between 1 and 256
+  inclusive` / `argument couldn't be parsed into an integer` wording. This is
+  a deliberate deviation: Valkey 9.1.2 marks the entry `DEBUG_CONFIG |
+  MODIFIABLE_CONFIG` with range 1-256 and can change the count at runtime;
+  FerroKV treats it as immutable and accepts only the truthful value 1 rather
+  than silently claiming threads it does not have.
 - **`save` points** are parsed with Valkey's grammar and CONFIG SET validation
   (`config.c:setConfigSaveOption`, including `strtoll` semantics: `+900`,
   `0900` and C `isspace`'s vertical tab are valid), but FerroKV still has no

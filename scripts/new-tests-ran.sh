@@ -587,6 +587,12 @@ tests=(
   shutdown_after_writer_finished_runs_bookkeeping
   thread_shutdown_after_writer_finished_runs_bookkeeping
   thread_abort_after_writer_finished_without_scan_tick_clears_thread_snapshot
+  # ADR-0010 (c) step 4: io-threads is exposed honestly (real count 1)
+  config_get_reports_io_threads_one
+  config_set_io_threads_is_refused_as_immutable
+  config_get_io_threads_matches_glob
+  cli_accepts_io_threads_one
+  cli_refuses_io_threads_four
 )
 rc=0
 : > "$out"
