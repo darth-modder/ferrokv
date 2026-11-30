@@ -336,6 +336,9 @@ mod tests {
         use std::mem::size_of;
         use std::os::raw::c_void;
 
+        // SAFETY (all three helpers): `name` is a NUL-terminated `CStr` and
+        // each `oldp`/`oldlenp` pair points at a live, correctly sized local
+        // whose length matches what jemalloc documents for that mallctl.
         unsafe fn get_bool(name: &CStr) -> Option<bool> {
             let mut v: bool = false;
             let mut len = size_of::<bool>();
@@ -350,6 +353,7 @@ mod tests {
             };
             (rc == 0).then_some(v)
         }
+        // SAFETY: as above; jemalloc writes one `ssize_t` and updates `len`.
         unsafe fn get_ssize(name: &CStr) -> Option<isize> {
             let mut v: isize = 0;
             let mut len = size_of::<isize>();
@@ -364,29 +368,36 @@ mod tests {
             };
             (rc == 0).then_some(v)
         }
-        unsafe fn get_str(name: &CStr) -> Option<String> {
-            let mut buf = [0u8; 64];
-            let mut len = buf.len();
+        // SAFETY: `opt.*` string mallctls return a `const char *` and require
+        // `*oldlenp == size_of::<*const c_char>()`. We read the pointer, then
+        // dereference it as a NUL-terminated jemalloc-owned static string.
+        unsafe fn get_cstr(name: &CStr) -> Option<String> {
+            let mut p: *const std::os::raw::c_char = std::ptr::null();
+            let mut len = size_of::<*const std::os::raw::c_char>();
             let rc = unsafe {
                 tikv_jemalloc_sys::mallctl(
                     name.as_ptr(),
-                    buf.as_mut_ptr().cast::<c_void>(),
+                    (&mut p as *mut *const std::os::raw::c_char).cast::<c_void>(),
                     &mut len,
                     std::ptr::null_mut(),
                     0,
                 )
             };
-            if rc != 0 {
+            if rc != 0 || p.is_null() {
                 return None;
             }
-            Some(
-                unsafe { CStr::from_ptr(buf.as_ptr().cast()) }
-                    .to_string_lossy()
-                    .into_owned(),
-            )
+            // SAFETY: mallctl wrote a non-null `const char *` to a static,
+            // NUL-terminated jemalloc option string (F7).
+            Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
         }
         println!("allocator_name={}", allocator_name());
-        println!("opt.thp={:?}", unsafe { get_str(c"opt.thp") });
+        println!("opt.thp={:?}", unsafe { get_cstr(c"opt.thp") });
+        println!(
+            "sys_thp_enabled={:?}",
+            std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+                .ok()
+                .map(|s| s.trim().to_string())
+        );
         println!("opt.retain={:?}", unsafe { get_bool(c"opt.retain") });
         println!("opt.dirty_decay_ms={:?}", unsafe {
             get_ssize(c"opt.dirty_decay_ms")
