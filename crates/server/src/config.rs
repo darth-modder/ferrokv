@@ -218,6 +218,17 @@ const DEFS: &[Def] = &[
         kind: Kind::Int(1, i32::MAX as i64),
         immutable: true,
     },
+    // port of valkey-9.1.2 config.c:standardConfig (io-threads). FerroKV has no
+    // I/O threads, so the real count is always 1. Unlike Valkey's runtime
+    // MODIFIABLE_CONFIG entry, it is immutable here: a value above 1 could not
+    // be honoured, so CONFIG SET refuses every value and startup accepts only
+    // `--io-threads 1`.
+    Def {
+        name: "io-threads",
+        alias: None,
+        kind: Kind::Int(1, 256),
+        immutable: true,
+    },
     Def {
         name: "hz",
         alias: None,

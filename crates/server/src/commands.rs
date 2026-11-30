@@ -138,6 +138,7 @@ impl Server {
             skip_checksum_validation: false,
             config: HashMap::from([
                 (b"databases".to_vec(), b"16".to_vec()),
+                (b"io-threads".to_vec(), b"1".to_vec()),
                 (b"hz".to_vec(), b"10".to_vec()),
                 (b"proto-max-bulk-len".to_vec(), b"536870912".to_vec()),
                 (b"maxmemory".to_vec(), b"0".to_vec()),

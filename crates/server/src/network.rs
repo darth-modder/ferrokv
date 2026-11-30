@@ -179,6 +179,11 @@ pub(super) fn run() -> io::Result<()> {
     let mut snapshot_reader_cpu = None;
     let mut hash_max_listpack_entries: Option<i64> = None;
     let mut hash_max_listpack_value: Option<i64> = None;
+    // `--io-threads N` (config.c:standardConfig). FerroKV has no I/O threads:
+    // only the truthful count 1 is accepted. Values outside Valkey's 1..=256
+    // keep Valkey's parse/range wording; an in-range value above 1 is refused
+    // because it could not be honoured.
+    let mut io_threads: Option<Vec<u8>> = None;
     // `--save "900 1 ..."` / `--save ""` (config.c:setConfigSaveOption);
     // repeated `--save` accumulates, an empty one resets.
     let mut save_points: Option<Vec<(i64, i64)>> = None;
@@ -396,6 +401,33 @@ pub(super) fn run() -> io::Result<()> {
                 };
                 hash_max_listpack_value = Some(value);
             }
+            "--io-threads" => {
+                let Some(raw) = it.next() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "io-threads needs a value",
+                    ));
+                };
+                let Some(value) = super::string2ll(raw.as_bytes()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "argument couldn't be parsed into an integer",
+                    ));
+                };
+                if !(1..=256).contains(&value) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "argument must be between 1 and 256 inclusive",
+                    ));
+                }
+                if value != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "FerroKV has no I/O threads; io-threads must be 1",
+                    ));
+                }
+                io_threads = Some(value.to_string().into_bytes());
+            }
             "--save" => {
                 // server.c:7594-7609: `--save` followed by another `--flag`,
                 // or `--save` at the end, is `save ""`; it does not consume
@@ -473,6 +505,9 @@ pub(super) fn run() -> io::Result<()> {
         server
             .config
             .insert(b"save".to_vec(), super::config::save_points_text(&points));
+    }
+    if let Some(value) = io_threads {
+        server.config.insert(b"io-threads".to_vec(), value);
     }
     if let Some(value) = shutdown_on_sigint {
         server.config.insert(b"shutdown-on-sigint".to_vec(), value);
