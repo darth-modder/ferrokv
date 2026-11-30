@@ -50,3 +50,16 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 [[profile.default.overrides]]
 filter = 'package(encodings-oracle) & test(/^(fuzz_one_million_ops|sequences_across_the_count_sentinel|sequences_from_empty_are_byte_identical|ql_fuzz_one_million_ops|sequences_with_compression_match_c|sequences_without_compression_match_c|views_attached_at_random_points_with_compression|views_attached_at_random_points_without_compression|views_on_fill_minus_2_and_minus_5_with_plain_nodes)$/)'
 slow-timeout = { period = "60s", terminate-after = 39 }
+
+# 4c fix3: the latch-bracket acceptance is a production-cost claim measured as
+# a median (never a minimum). Run it alone: the group has one slot, and
+# `threads-required` claims the whole global pool so no test from another group
+# runs beside it (a test group alone does not exclude the global group). This
+# keeps another test's run queue from inflating the median on a wide host.
+[test-groups.latch-bracket]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(encodings) & test(=hashtable::view::tests::latch_bracket_costs_at_most_5us)'
+test-group = 'latch-bracket'
+threads-required = 64

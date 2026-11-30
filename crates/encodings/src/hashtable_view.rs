@@ -781,24 +781,18 @@ fn run_bytes_for(run: RunId) -> Arc<AtomicUsize> {
 /// `by_table.values().any(..)` walked every open clone on each seal (~100 µs at
 /// 16 000 clones) and violated `cells.G10.pump_tail` ("never O(open)").
 fn run_release_if_drained(reg: &Registry, run: RunId) {
-    // The test hook records how many registry entries the release check
-    // actually inspects. This is a real count, not a constant: the O(1) path
-    // probes exactly one `open_by_run` entry; the RED mutation restores the
-    // pre-fix `by_table.values().any(..)` scan and counts each entry it walks
-    // (`by_table.len()` per call), so the acceptance test fails.
-    let still_open = {
-        #[cfg(test)]
-        {
-            let found = reg.open_by_run.contains_key(&run);
-            // One measured registry entry probed by the O(1) lookup.
-            tests::test_run_release_scans_add(1);
-            found
-        }
-        #[cfg(not(test))]
-        {
-            reg.open_by_run.contains_key(&run)
-        }
-    };
+    // One expression for both builds (4c fix3 F4): the shipped branch is the
+    // tested one. The callback records one O(1) registry lookup per call; the
+    // guard against a reintroduced O(open) `by_table` scan is the release-check
+    // timing assertion in `pump_tail_release_acceptance` (N = 16 000 vs N = 16).
+    #[cfg(test)]
+    let started = Instant::now();
+    let still_open = reg.open_by_run.contains_key(&run);
+    #[cfg(test)]
+    {
+        tests::test_run_release_scans_add(1);
+        tests::test_release_ns_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
     if !still_open {
         RUN_BYTES
             .lock()
@@ -6663,9 +6657,10 @@ mod tests {
         PUMP_TAIL.with(|c| c.take())
     }
 
-    // 4c fix round 1 item 3 probe: `by_table` entries examined by
-    // `run_release_if_drained` since the last reset. The O(1) fix examines 0;
-    // a restored O(open) scan examines `by_table.len()` per seal.
+    // 4c fix round 1 item 3 probe: `run_release_if_drained` calls since the
+    // last reset. The O(1) path probes exactly one `open_by_run` entry per
+    // call; a restored O(open) scan is caught by the N = 16 000 vs N = 16
+    // timing assertion in `pump_tail_release_acceptance` (4c fix3 F4).
     #[cfg(test)]
     thread_local! {
         static RUN_RELEASE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -6684,6 +6679,30 @@ mod tests {
     #[cfg(test)]
     pub(crate) fn test_run_release_scans() -> usize {
         RUN_RELEASE_SCANS.with(|c| c.get())
+    }
+
+    // 4c fix3 F4: nanoseconds spent inside `run_release_if_drained` since the
+    // last reset. The whole pump tail legitimately carries an O(open) prefix
+    // memmove in `remove_from_open` (≤ 128 KB at 16k clones), so the O(1) vs
+    // O(open) release scan is timed here, not through the whole-tail figure.
+    #[cfg(test)]
+    thread_local! {
+        static RUN_RELEASE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_release_ns_add(ns: u64) {
+        RUN_RELEASE_NS.with(|c| c.set(c.get().saturating_add(ns)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_release_ns_reset() {
+        RUN_RELEASE_NS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_release_ns() -> u64 {
+        RUN_RELEASE_NS.with(|c| c.get())
     }
 
     // 4c-B FQ-2(a) probe: the high-water `pending.len()` since the last reset.
@@ -10052,52 +10071,88 @@ mod tests {
         }
     }
 
+    /// 4c fix3 F4: the median pump tail and the median time inside
+    /// `run_release_if_drained` for `n` single-root clones over 200 pumps.
+    /// Each pump with an open head seals exactly one clone and runs the release
+    /// check once; only those samples count (an empty registry has no tail).
+    #[cfg(not(miri))]
+    unsafe fn tail_medians_for(ty: *mut HashtableType, n: usize) -> (Duration, Duration) {
+        let owner = new_owner();
+        let mut tables: Vec<*mut Hashtable> = Vec::with_capacity(n);
+        for _ in 0..n {
+            // SAFETY: fresh test table of the shared static type; the clone is
+            // attached in this owner and aborted/released before the test ends.
+            let ht = unsafe { single_root_h_table(ty) };
+            let _ib = unsafe { attach_ht_owner(ht, false, owner) };
+            tables.push(ht);
+        }
+        let mut tails: Vec<Duration> = Vec::with_capacity(200);
+        let mut releases: Vec<Duration> = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let _ = test_pump_tail_take();
+            test_release_ns_reset();
+            let scans0 = test_run_release_scans();
+            // SAFETY: no keyspace write handle is live; `owner` identifies the
+            // store whose clones this pump advances (the test is serial).
+            let _ = unsafe {
+                view_pump(
+                    owner,
+                    Instant::now() + Duration::from_micros(500),
+                    PumpSource::Tick,
+                )
+            };
+            if test_run_release_scans() == scans0 {
+                continue;
+            }
+            if let Some((_, tail)) = test_pump_tail_take() {
+                tails.push(tail);
+            }
+            releases.push(Duration::from_nanos(test_release_ns()));
+        }
+        abort_all();
+        for ht in tables {
+            // SAFETY: the clone attached to `ht` was aborted just above and
+            // was never adopted, so the test still owns the table.
+            unsafe { hashtable_release(ht) };
+        }
+        tails.sort();
+        releases.sort();
+        (tails[tails.len() / 2], releases[releases.len() / 2])
+    }
+
     /// 4c-A release acceptance (reported, not a RED): the tail stays in the
     /// tens of µs with 16 000 open clones. Laptop timing, so `#[ignore]`.
+    ///
+    /// 4c fix3 F4: `run_release_if_drained` must be O(1), not O(open). The
+    /// whole pump tail legitimately carries the O(open) prefix memmove in
+    /// `remove_from_open` (≤ 128 KB at 16k clones), so the assertion times the
+    /// release check itself: its median at N = 16 000 is within 3x of the
+    /// median at N = 16. A restored `by_table.values().any(..)` scan in the
+    /// shared branch (the M2 mutation) scans 16 000 entries per seal and blows
+    /// the ratio, while the O(1) `open_by_run` lookup does not.
     #[test]
     #[cfg(not(miri))]
     #[cfg_attr(debug_assertions, ignore = "release acceptance, reported")]
     fn pump_tail_release_acceptance() {
         unsafe {
-            let owner = new_owner();
-            let n = 16_000usize;
-            // Static type: two clones are adopted below, and a stack type that
-            // dies before the TLS Registry would make a panic unwind free a
-            // pinned table through a dangling `rtype`.
             let ty = shared_h_type();
-            let mut tables: Vec<*mut Hashtable> = Vec::with_capacity(n);
-            for _ in 0..n {
-                let ht = single_root_h_table(ty);
-                let _ib = attach_ht_owner(ht, false, owner);
-                tables.push(ht);
-            }
-            let mut tails: Vec<Duration> = Vec::with_capacity(200);
-            for _ in 0..200 {
-                let _ = test_pump_tail_take();
-                let _ = view_pump(
-                    owner,
-                    Instant::now() + Duration::from_micros(500),
-                    PumpSource::Tick,
-                );
-                if let Some((_, tail)) = test_pump_tail_take() {
-                    tails.push(tail);
-                }
-            }
-            tails.sort();
-            let med = tails[tails.len() / 2];
-            let p90 = tails[tails.len() * 9 / 10];
-            let max = *tails.last().expect("samples");
+            let (small_tail, small_release) = tail_medians_for(ty, 16);
+            let (large_tail, large_release) = tail_medians_for(ty, 16_000);
             eprintln!(
-                "pump_tail release acceptance: median {:?}, p90 {:?}, max {:?} over {} pumps",
-                med,
-                p90,
-                max,
-                tails.len()
+                "pump_tail release acceptance: tail N=16 {small_tail:?}, N=16000 {large_tail:?}; \
+                 release check N=16 {small_release:?}, N=16000 {large_release:?}, ratio {:.2}",
+                large_release.as_secs_f64() / small_release.as_secs_f64()
             );
-            abort_all();
-            for ht in tables {
-                hashtable_release(ht);
-            }
+            assert!(
+                large_tail <= small_tail.saturating_mul(3),
+                "the pump tail is O(open): median N=16000 {large_tail:?} exceeds 3x \
+                 N=16 {small_tail:?}"
+            );
+            assert!(
+                large_release <= small_release.saturating_mul(3),
+                "the release check is O(open): median N=16000 {large_release:?} exceeds 3x \
+                 N=16 {small_release:?}"
+            );
         }
     }
 
@@ -11285,7 +11340,13 @@ mod tests {
     }
 
     /// ADR-0010 (c) 4c-B B5 acceptance (release only): the latch bracket costs
-    /// at most 5 µs per pump call, median of 1001 brackets.
+    /// at most 5 µs per pump call, median of 1001 brackets. Measured in
+    /// nanoseconds (4c fix3): truncating each sample to whole microseconds
+    /// rounded a real sub-µs distribution up and made the bound load-sensitive.
+    /// The test runs in the serial `latch-bracket` nextest group with
+    /// `threads-required` claiming the global pool (`.config/nextest.toml`) so
+    /// another test cannot inflate the median; the median, not the minimum, is
+    /// the claimed property.
     #[cfg(all(target_os = "linux", not(miri), target_pointer_width = "64"))]
     #[test]
     #[cfg_attr(debug_assertions, ignore)]
@@ -11295,11 +11356,19 @@ mod tests {
             let t = Instant::now();
             let b = super::PreemptBracket::start();
             b.finish();
-            samples.push(u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX));
+            samples.push(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
         samples.sort_unstable();
         let median = samples[samples.len() / 2];
-        assert!(median <= 5, "median bracket cost {median} µs exceeds 5 µs");
+        eprintln!(
+            "latch bracket: median {median} ns (min {}, max {})",
+            samples[0],
+            samples[samples.len() - 1]
+        );
+        assert!(
+            median <= 5_000,
+            "median bracket cost {median} ns exceeds 5000 ns"
+        );
     }
 
     /// ADR-0010 (c) 4c-B B5: off Linux (and under Miri) the five latch fields
