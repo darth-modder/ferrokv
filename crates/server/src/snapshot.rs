@@ -1122,7 +1122,13 @@ impl Server {
         let Some(run) = self.snapshot.take() else {
             return;
         };
-        if run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
+        // The precondition: end_snapshot_run is only ever entered in the state
+        // the tick enters it (traversal_done, writer finished). In the thread
+        // build a finished writer is not enough: only the tick clears each
+        // Db's `thread_snapshot`, so entering early would leave it set and the
+        // next snapshot start would panic. Anything else falls through to the
+        // kill path, exactly as at acd7814.
+        if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
             // The dump is already on disk: finish the run normally so its
             // bookkeeping is recorded before the caller shuts down or keeps
             // serving.
@@ -8414,6 +8420,84 @@ mod thread_clone_server_tests {
             previous,
             "the writer already published its dump"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// F3 (thread build): the writer can publish between scan-done and the next
+    /// tick. `abort_snapshot_for_shutdown` must not take the tick's
+    /// `end_snapshot_run` branch then: only the tick clears each Db's
+    /// `thread_snapshot`, so the early branch would leave it set and the next
+    /// snapshot start panics at `keyspace/src/lib.rs:1243`. The scan is polled
+    /// WITHOUT a tick, so `traversal_done` stays false while the held writer is
+    /// released, finishes and publishes.
+    #[test]
+    fn thread_abort_after_writer_finished_without_scan_tick_clears_thread_snapshot() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("thread-abort-before-scan-tick");
+        server.snapshot_dir = dir.clone();
+        for i in 0..64 {
+            server
+                .store
+                .db(0)
+                .expect("db0")
+                .set(format!("k{i}").as_bytes(), &[b'v'; 200], None);
+        }
+        HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
+        server.start_bgsave().expect("BGSAVE start");
+        let end = Instant::now() + Duration::from_secs(60);
+        let dbs = {
+            let run = server.snapshot.as_ref().expect("run");
+            let thread = run.thread.as_ref().expect("traversal thread");
+            while !thread.is_scan_done() {
+                assert!(Instant::now() < end, "the scan never finished");
+                std::thread::yield_now();
+            }
+            assert!(
+                !run.traversal_done,
+                "precondition: no tick has observed scan-done"
+            );
+            run.dbs.clone()
+        };
+        let handle = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle");
+        handle.test_hold_writer(false);
+        while !handle.is_finished() {
+            assert!(Instant::now() < end, "the writer never finished");
+            std::thread::yield_now();
+        }
+        assert!(
+            !server.snapshot.as_ref().expect("run").traversal_done,
+            "precondition: the writer published before any tick"
+        );
+        server.abort_snapshot_for_shutdown();
+        assert!(server.snapshot.is_none(), "the run was ended");
+        // Capture the leak before the next start, then let `start_bgsave` be the
+        // thing that fails on the unguarded code: it panics in
+        // `keyspace::Db::start_thread_snapshot_inner` on the leftover snapshot.
+        let leaked: Vec<u32> = dbs
+            .iter()
+            .copied()
+            .filter(|&db| {
+                server
+                    .store
+                    .db(db)
+                    .expect("database index")
+                    .snapshot_present()
+            })
+            .collect();
+        server.start_bgsave().expect("the next BGSAVE starts");
+        assert!(
+            leaked.is_empty(),
+            "the aborted run left a thread snapshot on {leaked:?}"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
         std::fs::remove_dir_all(&dir).ok();
     }
 

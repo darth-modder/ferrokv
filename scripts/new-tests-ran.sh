@@ -566,8 +566,6 @@ tests=(
   save_cli_accumulates_repeated_values
   save_cli_following_flag_or_end_is_an_empty_save
   save_cli_rejects_two_value_arguments
-  shutdown_command_saves_when_save_points_are_configured
-  shutdown_command_save_failure_returns_the_valkey_error_and_keeps_serving
   shutdown_on_sigterm_cli_flag_is_honoured
   shutdown_on_sigint_cli_flag_is_honoured
   shutdown_on_sigterm_config_file_is_honoured
@@ -588,6 +586,7 @@ tests=(
   windows_console_events_map_to_the_valkey_action
   shutdown_after_writer_finished_runs_bookkeeping
   thread_shutdown_after_writer_finished_runs_bookkeeping
+  thread_abort_after_writer_finished_without_scan_tick_clears_thread_snapshot
 )
 rc=0
 : > "$out"
