@@ -1012,90 +1012,97 @@ impl Server {
                 &mut self.snapshot_pump_us_at_clone_done,
                 &mut self.snapshot_clone_done_set,
             );
-            let mut run = self.snapshot.take().expect("active snapshot");
-            // ADR-0010 (c) 4b: freeze the run's wall time and traversal time
-            // for INFO after the run has left the active slot.
-            self.snapshot_last_run_elapsed_us = run.started.elapsed().as_micros() as u64;
-            // fix2 H-A: freeze the slice-only traversal time, not the
-            // pump-inclusive duty accumulator.
-            self.snapshot_last_traversal_us = run.traversal_slice_ns / 1_000;
-            #[cfg(test)]
-            if let Some(counters) = run.run_counters() {
-                self.snapshot_last_run_counters = Some(counters);
-            }
-            // M3: a writer can fail between the post-pump check above and this
-            // end block (e.g. it exits right after that check). Abort this run's
-            // clones and every Db's snapshot unconditionally before the join so
-            // nothing stays marked/charged. A success has already closed every
-            // clone in the writer, so this is a no-op there; a kill path aborted
-            // them above (also a no-op). `Drop for SnapshotRun` covers unwinds.
-            // A clean writer must have sealed every clone on its own: count the
-            // open ones before the abort hides them.
-            let open_at_end = run.run_ref().map_or(0, |r| keyspace::run_open(r.id()));
-            run.abort_clones();
-            for &db in &run.dbs {
-                self.store.db(db).expect("database index").abort_snapshot();
-            }
-            let handle = run.handle.take().expect("writer handle");
-            let (result, written) = handle.wait_counted();
-            self.snapshot_writer_bytes_done += written as u64;
-            // 3-iv: with the writer finished, stop and join the reader. The
-            // traversal thread is kept through the clone tail above (so a kill
-            // can request_abort and INFO can read the run); this is the one
-            // join. A panic in the reader fails the run.
-            #[cfg(feature = "snapshot-thread")]
-            let mut reader_failed = false;
-            #[cfg(feature = "snapshot-thread")]
-            if let Some(thread) = run.thread.take() {
-                self.snapshot_counters = counters_of(thread.control());
-                thread.stop();
-                if thread.join().is_err() {
-                    reader_failed = true;
-                }
-            }
-            #[cfg(not(feature = "snapshot-thread"))]
-            let reader_failed = false;
-            let ok = result.is_ok() && !run.cancelled.get() && !reader_failed;
-            // Only a clean writer is expected to have sealed every clone on its
-            // own; a failure/abort is handled by the unconditional abort above.
-            if ok {
-                debug_assert_eq!(open_at_end, 0, "writer finished with clones still open");
-            }
-            // Valkey sets rdb_save_time_last for every ending child, killed or not.
-            self.rdb_last_bgsave_time_sec = run.started.elapsed().as_secs() as i64;
-            // port of valkey-9.1.2 rdb.c:backgroundSaveDoneHandlerDisk (a child killed with
-            // SIGUSR1 by killRDBChild, as flushAllDataAndResetRDB does, leaves
-            // lastbgsave_status, the save time and the dirty count unchanged)
-            if run.killed {
-                return;
-            }
-            self.rdb_last_bgsave_ok = ok;
-            if ok {
-                self.rdb_last_bgsave_error = None;
-                self.rdb_last_save_time = unix_ms() / 1000;
-                self.rdb_changes_since_last_save = self
-                    .rdb_changes_since_last_save
-                    .saturating_sub(run.changes_at_start);
-            } else {
-                // port of valkey-9.1.2 rdb.c:backgroundSaveDoneHandlerDisk (a failed
-                // child sets lastbgsave_status to err and logs a warning; the BGSAVE
-                // reply was already sent as "Background saving started", and a
-                // synchronous SAVE reports the failure when it joins the writer).
-                // Covers temp-create failures, which now happen in the writer thread:
-                // the event loop never sees them synchronously.
-                let message = match &result {
-                    Err(error) => error.to_string(),
-                    Ok(()) if run.cancelled.get() => "snapshot aborted".to_string(),
-                    Ok(()) => "Background saving failed".to_string(),
-                };
-                self.rdb_last_bgsave_error = Some(message.clone());
-                eprintln!("Background saving error: {message}");
-            }
+            let run = self.snapshot.take().expect("active snapshot");
+            self.end_snapshot_run(run);
         }
     }
 
-    /// Abort and join an active snapshot on the SHUTDOWN exit path, before
-    /// `keyspace::lazyfree::shutdown()`.
+    /// The end block shared by the normal tick path and the shutdown/cancel
+    /// path: join the writer, run the last-run stats and update LASTSAVE /
+    /// `rdb_changes_since_last_save` (or `rdb_last_bgsave_status=err`).
+    fn end_snapshot_run(&mut self, mut run: SnapshotRun) {
+        // ADR-0010 (c) 4b: freeze the run's wall time and traversal time
+        // for INFO after the run has left the active slot.
+        self.snapshot_last_run_elapsed_us = run.started.elapsed().as_micros() as u64;
+        // fix2 H-A: freeze the slice-only traversal time, not the
+        // pump-inclusive duty accumulator.
+        self.snapshot_last_traversal_us = run.traversal_slice_ns / 1_000;
+        #[cfg(test)]
+        if let Some(counters) = run.run_counters() {
+            self.snapshot_last_run_counters = Some(counters);
+        }
+        // M3: a writer can fail between the post-pump check above and this
+        // end block (e.g. it exits right after that check). Abort this run's
+        // clones and every Db's snapshot unconditionally before the join so
+        // nothing stays marked/charged. A success has already closed every
+        // clone in the writer, so this is a no-op there; a kill path aborted
+        // them above (also a no-op). `Drop for SnapshotRun` covers unwinds.
+        // A clean writer must have sealed every clone on its own: count the
+        // open ones before the abort hides them.
+        let open_at_end = run.run_ref().map_or(0, |r| keyspace::run_open(r.id()));
+        run.abort_clones();
+        for &db in &run.dbs {
+            self.store.db(db).expect("database index").abort_snapshot();
+        }
+        let handle = run.handle.take().expect("writer handle");
+        let (result, written) = handle.wait_counted();
+        self.snapshot_writer_bytes_done += written as u64;
+        // 3-iv: with the writer finished, stop and join the reader. The
+        // traversal thread is kept through the clone tail above (so a kill
+        // can request_abort and INFO can read the run); this is the one
+        // join. A panic in the reader fails the run.
+        #[cfg(feature = "snapshot-thread")]
+        let mut reader_failed = false;
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(thread) = run.thread.take() {
+            self.snapshot_counters = counters_of(thread.control());
+            thread.stop();
+            if thread.join().is_err() {
+                reader_failed = true;
+            }
+        }
+        #[cfg(not(feature = "snapshot-thread"))]
+        let reader_failed = false;
+        let ok = result.is_ok() && !run.cancelled.get() && !reader_failed;
+        // Only a clean writer is expected to have sealed every clone on its
+        // own; a failure/abort is handled by the unconditional abort above.
+        if ok {
+            debug_assert_eq!(open_at_end, 0, "writer finished with clones still open");
+        }
+        // Valkey sets rdb_save_time_last for every ending child, killed or not.
+        self.rdb_last_bgsave_time_sec = run.started.elapsed().as_secs() as i64;
+        // port of valkey-9.1.2 rdb.c:backgroundSaveDoneHandlerDisk (a child killed with
+        // SIGUSR1 by killRDBChild, as flushAllDataAndResetRDB does, leaves
+        // lastbgsave_status, the save time and the dirty count unchanged)
+        if run.killed {
+            return;
+        }
+        self.rdb_last_bgsave_ok = ok;
+        if ok {
+            self.rdb_last_bgsave_error = None;
+            self.rdb_last_save_time = unix_ms() / 1000;
+            self.rdb_changes_since_last_save = self
+                .rdb_changes_since_last_save
+                .saturating_sub(run.changes_at_start);
+        } else {
+            // port of valkey-9.1.2 rdb.c:backgroundSaveDoneHandlerDisk (a failed
+            // child sets lastbgsave_status to err and logs a warning; the BGSAVE
+            // reply was already sent as "Background saving started", and a
+            // synchronous SAVE reports the failure when it joins the writer).
+            // Covers temp-create failures, which now happen in the writer thread:
+            // the event loop never sees them synchronously.
+            let message = match &result {
+                Err(error) => error.to_string(),
+                Ok(()) if run.cancelled.get() => "snapshot aborted".to_string(),
+                Ok(()) => "Background saving failed".to_string(),
+            };
+            self.rdb_last_bgsave_error = Some(message.clone());
+            eprintln!("Background saving error: {message}");
+        }
+    }
+
+    /// Abort and join an active snapshot on the shutdown exit and cancel paths,
+    /// before `keyspace::lazyfree::shutdown()`.
     ///
     /// A `StreamHandle` dropped while its writer is still running detaches the
     /// thread (see `StreamHandle::drop`); a detached writer that later fails calls
@@ -1103,12 +1110,26 @@ impl Server {
     /// Aborting and joining the writer here means every such submit happens-before
     /// the lazyfree drain, so the "nothing submits past this point" contract in
     /// `network.rs` holds: after this returns, no snapshot writer exists that could
-    /// submit. The outcome is discarded: the process is exiting, and a save that
-    /// fails on the way out is already reported through the writer path.
+    /// submit.
+    ///
+    /// This also runs on the failed-final-save cancel path, where the server keeps
+    /// serving. A writer that has already published its dump is not aborted: the
+    /// normal end block must run its bookkeeping (LASTSAVE,
+    /// `rdb_changes_since_last_save`, last-run stats), otherwise INFO claims the
+    /// published dump never happened. Only an unfinished writer is killed, exactly
+    /// as Valkey's `killRDBChild` does.
     pub(super) fn abort_snapshot_for_shutdown(&mut self) {
-        let Some(mut run) = self.snapshot.take() else {
+        let Some(run) = self.snapshot.take() else {
             return;
         };
+        if run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
+            // The dump is already on disk: finish the run normally so its
+            // bookkeeping is recorded before the caller shuts down or keeps
+            // serving.
+            self.end_snapshot_run(run);
+            return;
+        }
+        let mut run = run;
         #[cfg(test)]
         if let Some(counters) = run.run_counters() {
             self.snapshot_last_run_counters = Some(counters);
@@ -3569,6 +3590,82 @@ mod clone_server_tests {
             std::fs::read(&path).expect("dump"),
             previous,
             "the next BGSAVE publishes a new dump"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Guard: `abort_snapshot_for_shutdown` sees a writer that has already
+    /// published and lets the normal end block run its bookkeeping. On the
+    /// failed-final-save cancel path the server keeps serving, so LASTSAVE and
+    /// `rdb_changes_since_last_save` must reflect the published dump rather
+    /// than claiming it never happened. (default build)
+    #[test]
+    fn shutdown_after_writer_finished_runs_bookkeeping() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("shutdown-after-writer-finished");
+        server.snapshot_dir = dir.clone();
+        for i in 0..64 {
+            server
+                .store
+                .db(0)
+                .expect("db0")
+                .set(format!("k{i}").as_bytes(), &[b'v'; 200], None);
+        }
+        server.rdb_last_bgsave_ok = true;
+        server.rdb_last_save_time = 12345;
+        server.rdb_changes_since_last_save = 7;
+        let path = dir.join("dump.rdb");
+        let previous = b"previous-dump".to_vec();
+        std::fs::write(&path, &previous).expect("previous dump");
+        HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
+        server.start_bgsave().expect("BGSAVE start");
+        let end = Instant::now() + Duration::from_secs(60);
+        while !server.snapshot.as_ref().expect("run").traversal_done {
+            assert!(Instant::now() < end, "the traversal never finished");
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        let handle = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle");
+        handle.test_hold_writer(false);
+        while !handle.is_finished() {
+            assert!(Instant::now() < end, "the writer never finished");
+            std::thread::yield_now();
+        }
+        // No tick after the writer finished: the normal end block has not run.
+        assert!(
+            server.snapshot.is_some(),
+            "precondition: the run's end block is still pending"
+        );
+        server.abort_snapshot_for_shutdown();
+        assert!(server.snapshot.is_none(), "the run was finished");
+        assert!(
+            server.rdb_last_bgsave_ok,
+            "the published save keeps status ok"
+        );
+        assert!(
+            server.rdb_last_save_time > 12345,
+            "a published dump advances LASTSAVE even on the cancel path"
+        );
+        assert_eq!(
+            server.rdb_changes_since_last_save, 0,
+            "a published dump subtracts its start count"
+        );
+        assert!(
+            server.rdb_last_bgsave_error.is_none(),
+            "a published save stores no error"
+        );
+        assert_eq!(keyspace::open_count(), 0, "no clone survives the run");
+        assert_ne!(
+            std::fs::read(&path).expect("dump"),
+            previous,
+            "the writer already published its dump"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8240,6 +8337,82 @@ mod thread_clone_server_tests {
             std::fs::read(&path).expect("dump"),
             previous,
             "the next BGSAVE publishes a new dump"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Guard: `abort_snapshot_for_shutdown` sees a writer that has already
+    /// published and lets the normal end block run its bookkeeping. On the
+    /// failed-final-save cancel path the server keeps serving, so LASTSAVE and
+    /// `rdb_changes_since_last_save` must reflect the published dump rather
+    /// than claiming it never happened. (thread build)
+    #[test]
+    fn thread_shutdown_after_writer_finished_runs_bookkeeping() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("thread-shutdown-after-writer-finished");
+        server.snapshot_dir = dir.clone();
+        for i in 0..64 {
+            server
+                .store
+                .db(0)
+                .expect("db0")
+                .set(format!("k{i}").as_bytes(), &[b'v'; 200], None);
+        }
+        server.rdb_last_bgsave_ok = true;
+        server.rdb_last_save_time = 12345;
+        server.rdb_changes_since_last_save = 7;
+        let path = dir.join("dump.rdb");
+        let previous = b"previous-dump".to_vec();
+        std::fs::write(&path, &previous).expect("previous dump");
+        HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
+        server.start_bgsave().expect("BGSAVE start");
+        let end = Instant::now() + Duration::from_secs(60);
+        while !server.snapshot.as_ref().expect("run").traversal_done {
+            assert!(Instant::now() < end, "the traversal never finished");
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        let handle = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle");
+        handle.test_hold_writer(false);
+        while !handle.is_finished() {
+            assert!(Instant::now() < end, "the writer never finished");
+            std::thread::yield_now();
+        }
+        // No tick after the writer finished: the normal end block has not run.
+        assert!(
+            server.snapshot.is_some(),
+            "precondition: the run's end block is still pending"
+        );
+        server.abort_snapshot_for_shutdown();
+        assert!(server.snapshot.is_none(), "the run was finished");
+        assert!(
+            server.rdb_last_bgsave_ok,
+            "the published save keeps status ok"
+        );
+        assert!(
+            server.rdb_last_save_time > 12345,
+            "a published dump advances LASTSAVE even on the cancel path"
+        );
+        assert_eq!(
+            server.rdb_changes_since_last_save, 0,
+            "a published dump subtracts its start count"
+        );
+        assert!(
+            server.rdb_last_bgsave_error.is_none(),
+            "a published save stores no error"
+        );
+        assert_eq!(clone_counters(&mut server), (0, 0, 0));
+        assert_ne!(
+            std::fs::read(&path).expect("dump"),
+            previous,
+            "the writer already published its dump"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
