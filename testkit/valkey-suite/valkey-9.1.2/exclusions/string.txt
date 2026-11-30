@@ -1,1 +1,2 @@
 MSETEX keyspace notifications | keyspace notifications (pub/sub delivery) | P1:pubsub
+Memory usage of embedded string value | DEBUG STRUCTSIZE/SDSLEN subcommands (missing feature: introspection; asserts Valkey C robj/sds layout) | P1b:introspection

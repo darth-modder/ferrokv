@@ -246,6 +246,7 @@ unit/type/string	1	DELIFEQ existing key, matching value
 unit/type/string	1	DELIFEQ existing key, non-matching value
 unit/type/string	1	DELIFEQ existing key, non-string value
 unit/type/string	1	DELIFEQ propagate as DEL command to replica
+unit/type/string	1	trim on SET with big value
 unit/type/list	1	packed node check compression with insert and pop
 unit/type/list	1	packed node check compression combined with trim
 unit/type/list	1	packed node check compression with lset
@@ -899,6 +900,18 @@ unit/hashexpire	1	HINCRBY - on expired field
 unit/hashexpire	1	HINCRBYFLOAT - on expired field
 unit/hashexpire	1	HDEL - expired field is removed without triggering expiry logic
 unit/hashexpire	1	expired_fields metric increments by one when single hash field expires
+unit/hashexpire	1	Key and field TTL expire simultaneously: entire hash should be deleted: s,
+unit/hashexpire	1	Millisecond/Seconds precision
+unit/hashexpire	1	Key and field TTL expire simultaneously: entire hash should be deleted: ms
+unit/hashexpire	2	Millisecond/Seconds precision
+unit/hashexpire	1	Ensure that key-level PERSIST on the key don't affect field TTL
+unit/hashexpire	1	Verify error when hash expire commands num fields is not provided
+unit/hashexpire	1	Overwriting hash with volatile fields updates keys_with_volatile_items tracking
+unit/hashexpire	1	RESTORE REPLACE clears keys_with_volatile_items tracking
+unit/hashexpire	1	Hash is skipped when all fields are expired during RDB load on primary
+unit/hashexpire	1	RESTORE loads expired hash fields
+unit/hashexpire	1	HPEXPIREAT near-2^63 timestamp does not crash on vector->rax split
+unit/hashexpire	1	HPEXPIREAT at LLONG_MAX keeps fields consistent and does not crash
 unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - listpack
 unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - hashtable
 unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - intset
@@ -1023,3 +1036,19 @@ integration/corrupt-dump	1	corrupt payload: fuzzer findings - leak in rdbloading
 integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty intset
 integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty set listpack
 integration/corrupt-dump	1	corrupt payload: fuzzer findings - set with duplicate elements causes sdiff to hang
+integration/rdb	1	test old version rdb file
+integration/rdb	1	Server started empty with non-existing RDB file
+integration/rdb	1	Server started empty with empty RDB file
+integration/aof	1	Unfinished MULTI: Server should start if load-truncated is yes
+integration/aof	1	Short read: Server should start if load-truncated is yes
+integration/aof	1	Append a new command after loading an incomplete AOF
+integration/aof	1	Short read + command: Server should start
+integration/aof	1	Short read: Utility should confirm the AOF is not valid
+integration/aof	1	Short read: Utility should show the abnormal line num in AOF
+integration/aof	1	Short read: Utility should be able to fix the AOF
+integration/aof	1	Fixed AOF: Server should have been started
+integration/aof	1	AOF+SPOP: Server should have been started
+integration/aof	2	AOF+SPOP: Server should have been started
+integration/aof	1	AOF+EXPIRE: Server should have been started
+integration/aof	1	AOF+EXPIRE: List should be empty
+integration/aof	1	Server should not try to convert DEL into EXPIREAT for EXPIRE -1
