@@ -203,6 +203,7 @@ version = "0.1.0"
 dependencies = [
  "alloc-acct",
  "proptest",
+ "windows-sys",
 ]
 
 [[package]]

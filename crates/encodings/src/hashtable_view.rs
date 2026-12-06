@@ -3553,10 +3553,44 @@ fn find_next_slot(st: &mut CloneState, deadline: Instant) -> Option<(usize, usiz
 
 /// ADR-0010 (c) 4b: records one copy step's duration on every return path.
 /// Only the pump (an open clone) constructs it, so it has no no-save cost.
-struct CopyStepTimer(Instant);
+///
+/// ADR-0010 (c) 4e-2b fix1: under `cfg(test)` it also samples the step's wall
+/// and thread-CPU time into the bench probe (`tests::step_probe_*`). The probe
+/// is armed only by the benchmarks, so ordinary tests pay one thread-local
+/// read per step and nothing else; production has no extra field or work.
+struct CopyStepTimer {
+    start: Instant,
+    #[cfg(test)]
+    cpu_start: Option<u128>,
+}
+
+impl CopyStepTimer {
+    fn start() -> Self {
+        #[cfg(test)]
+        let cpu_start = if tests::step_probe_active() {
+            tests::thread_cpu_ns()
+        } else {
+            None
+        };
+        Self {
+            start: Instant::now(),
+            #[cfg(test)]
+            cpu_start,
+        }
+    }
+}
+
 impl Drop for CopyStepTimer {
     fn drop(&mut self) {
-        record_copy_step(self.0.elapsed());
+        let elapsed = self.start.elapsed();
+        record_copy_step(elapsed);
+        #[cfg(test)]
+        if tests::step_probe_active() {
+            let cpu = tests::thread_cpu_ns()
+                .zip(self.cpu_start)
+                .map(|(end, start)| end.saturating_sub(start));
+            tests::record_step_sample(elapsed, cpu);
+        }
     }
 }
 
@@ -3754,7 +3788,7 @@ unsafe fn copy_step(
         // every return path; it is constructed only by the pump. The
         // step-4e-2h test delay is paid inside the guarded window, so it feeds
         // `snapshot_copy_step_max_us` and the enclosing pump call.
-        let _step_timer = CopyStepTimer(Instant::now());
+        let _step_timer = CopyStepTimer::start();
         maybe_delay_copy_step(sleep_once);
         // 4c-B B2: the step's copied-byte budget, reset per step. Every work
         // return path records it through the test hook.
@@ -4031,7 +4065,7 @@ unsafe fn reclaim_step_inner(
             // work as well as the command-path copy steps. The timer drops on
             // every `continue`/return below. The step-4e-2h test delay is paid
             // inside the timer when this is the pump's first step.
-            let _step_timer = CopyStepTimer(Instant::now());
+            let _step_timer = CopyStepTimer::start();
             maybe_delay_copy_step(sleep_once);
             // M-a: no top-of-loop deadline check. The pump calls the first
             // pinned clone unconditionally so it always makes one step; the
@@ -4572,10 +4606,91 @@ mod tests {
         unsafe { view_pump(LEGACY_OWNER, deadline, PumpSource::Wait) }
     }
     use crate::entry::{self, EXPIRY_NONE, Entry, Mstime, OwnedEntry, entry_create, entry_free};
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    // --- per-step wall/CPU probe (ADR-0010 (c) 4e-2b fix1) ------------------------------
+    //
+    // `CopyStepTimer` (the production step timer) arms this only from the
+    // benchmarks. It is per-thread: the benches run on the test thread, which
+    // is also the pumping thread. No production build compiles this module.
+
+    /// One copy step's sampled wall and thread-CPU time, in microseconds.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct StepSample {
+        pub wall_us: u64,
+        pub cpu_us: Option<u64>,
+    }
+
+    thread_local! {
+        static STEP_PROBE: RefCell<Option<Vec<StepSample>>> = const { RefCell::new(None) };
+    }
+
+    /// True while a benchmark is collecting step samples.
+    pub(crate) fn step_probe_active() -> bool {
+        STEP_PROBE.with(|p| p.borrow().is_some())
+    }
+
+    /// Begin collecting step samples on this thread (drops any previous run).
+    pub(crate) fn step_probe_start() {
+        STEP_PROBE.with(|p| *p.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// Stop collecting and return the samples taken since `step_probe_start`.
+    pub(crate) fn step_probe_take() -> Vec<StepSample> {
+        STEP_PROBE.with(|p| p.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// Fold one step of `wall` time (and CPU time when the OS provides it) into
+    /// the probe. Called from `CopyStepTimer::drop`.
+    pub(crate) fn record_step_sample(wall: Duration, cpu: Option<u128>) {
+        if !step_probe_active() {
+            return;
+        }
+        let wall_us = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX) / 1_000;
+        let cpu_us = cpu.map(|ns| u64::try_from(ns).unwrap_or(u64::MAX) / 1_000);
+        STEP_PROBE.with(|p| {
+            if let Some(samples) = p.borrow_mut().as_mut() {
+                samples.push(StepSample { wall_us, cpu_us });
+            }
+        });
+    }
+
+    /// This thread's accumulated CPU time, in nanoseconds, via
+    /// `CLOCK_THREAD_CPUTIME_ID` on Linux. On other platforms (and under Miri)
+    /// it returns `None`, and the bench reports wall time only.
+    #[cfg(all(not(miri), target_os = "linux"))]
+    pub(crate) fn thread_cpu_ns() -> Option<u128> {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        // Declared directly: encodings has no `libc` dependency and the brief
+        // forbids a new crates.io dependency. `clock_gettime` is in libc(7).
+        unsafe extern "C" {
+            fn clock_gettime(clockid: i32, tp: *mut Timespec) -> i32;
+        }
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable `timespec` for the duration of the call.
+        let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        if rc != 0 {
+            return None;
+        }
+        Some((ts.tv_sec as u128) * 1_000_000_000 + (ts.tv_nsec as u128))
+    }
+
+    #[cfg(not(all(not(miri), target_os = "linux")))]
+    pub(crate) fn thread_cpu_ns() -> Option<u128> {
+        None
+    }
 
     // --- u64 entries (key == value) -----------------------------------------------------
 
@@ -13194,6 +13309,3063 @@ mod tests {
                 }
                 prop_assert_eq!(open_count(), 0);
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // ADR-0010 (c) step 4e-2b fix1: in-process gate benches (G2b, G10-step).
+    //
+    // `#[test] #[ignore]` entries run in release by `scripts/adr10-4e2b.sh`. Every
+    // threshold that the gate-spec defines is read from the spec file passed with
+    // `--spec` (`ADR10_SPEC`); the path is required. G10 evaluates exactly the YAML
+    // `formulas.g10_invariant` and `cells.G10.ceiling_trigger`; G2b measures every
+    // ladder/sweep point and emits the raw per-rep points, because the rig computes
+    // `n_max`, `sigma_max_mb`, `e_max_mib` and the gating at import (v8.1).
+    //
+    // No production behaviour is touched: the only seams are the existing `cfg(test)`
+    // ones and the `CopyStepTimer` probe.
+    // -----------------------------------------------------------------------------------
+
+    use super::super::{
+        hashtable_buckets, hashtable_gen_hash_function, hashtable_longest_bucket_chain,
+        hashtable_rehash_microseconds, hashtable_set_hash_function_seed,
+    };
+    use super::PolicyHold;
+    use std::collections::BTreeMap;
+
+    const ADR10_SEED: [u8; 16] = [
+        0x10, 0x2b, 0x4e, 0x2b, 0x00, 0x0b, 0xad, 0x10, 0x4e, 0x2b, 0xca, 0xfe, 0xba, 0xbe, 0x0b,
+        0x01,
+    ];
+
+    // --- environment and the gate-spec reader -------------------------------------------
+
+    fn bn_env(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|s| !s.is_empty())
+    }
+
+    fn bn_env_f64(name: &str) -> Option<f64> {
+        bn_env(name).map(|s| s.parse().expect("numeric env value"))
+    }
+
+    fn bn_env_usize(name: &str) -> Option<usize> {
+        bn_env(name).map(|s| s.parse().expect("integer env value"))
+    }
+
+    fn bn_flag(name: &str) -> bool {
+        matches!(
+            bn_env(name).as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        )
+    }
+
+    fn bn_scalar(raw: &str) -> String {
+        let v = match raw.find(" #") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        let v = v.trim();
+        let v = v
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(v);
+        let v = v
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(v);
+        v.trim().to_string()
+    }
+
+    /// Minimal block-YAML reader: everything before the first `:` is a key, the
+    /// indentation defines nesting, and a non-empty value is recorded at the dotted
+    /// path. Block-list entries (`- value`) are recorded as `<path>.<index>` so the
+    /// benches can read every ladder from the spec. Inline maps are ignored; only
+    /// simple scalars are read. This is enough for the numeric gate-spec keys the
+    /// benches need, without a YAML crate.
+    fn bn_spec(path: &str) -> BTreeMap<String, String> {
+        let text =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read gate spec {path}: {e}"));
+        let mut map = BTreeMap::new();
+        let mut stack: Vec<(usize, String)> = Vec::new();
+        let mut list_counters: BTreeMap<String, usize> = BTreeMap::new();
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - trimmed.len();
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                // A block-list item belongs to the most recent `key:` (empty rest)
+                // on the stack. It is not an indentation event, so do not pop.
+                let mut full = String::new();
+                for (_, k) in &stack {
+                    full.push_str(k);
+                    full.push('.');
+                }
+                let parent = full.trim_end_matches('.').to_string();
+                if parent.is_empty() {
+                    // A Markdown bullet outside the YAML blocks, not a spec list.
+                    continue;
+                }
+                let n = list_counters.entry(parent.clone()).or_insert(0);
+                map.insert(format!("{parent}.{n}"), bn_scalar(item));
+                *n += 1;
+                continue;
+            }
+            while let Some((i, _)) = stack.last() {
+                if *i >= indent {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            let Some((key, rest)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let key = key.trim();
+            let rest = rest.trim();
+            if rest.is_empty() {
+                stack.push((indent, key.to_string()));
+            } else {
+                let mut full = String::new();
+                for (_, k) in &stack {
+                    full.push_str(k);
+                    full.push('.');
+                }
+                full.push_str(key);
+                map.insert(full, bn_scalar(rest));
+            }
+        }
+        map
+    }
+
+    fn bn_spec_get<'a>(spec: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+        spec.get(key)
+            .map(String::as_str)
+            .unwrap_or_else(|| panic!("gate spec is missing {key}"))
+    }
+
+    fn bn_spec_u64(spec: &BTreeMap<String, String>, key: &str) -> u64 {
+        bn_spec_get(spec, key)
+            .parse()
+            .unwrap_or_else(|_| panic!("gate spec {key} is not an integer"))
+    }
+
+    fn bn_spec_f64(spec: &BTreeMap<String, String>, key: &str) -> f64 {
+        bn_spec_get(spec, key)
+            .parse()
+            .unwrap_or_else(|_| panic!("gate spec {key} is not a number"))
+    }
+
+    fn bn_spec_required() -> BTreeMap<String, String> {
+        let path = bn_env("ADR10_SPEC")
+            .expect("--spec / ADR10_SPEC is required (the gate spec is never guessed)");
+        bn_spec(&path)
+    }
+
+    /// Every ladder the benches measure is read from the gate spec (ruling 5), never
+    /// from a constant. A missing/empty list is a hard error.
+    fn bn_spec_usize_list(spec: &BTreeMap<String, String>, key: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while let Some(v) = spec.get(&format!("{key}.{i}")) {
+            out.push(
+                v.parse()
+                    .unwrap_or_else(|_| panic!("gate spec {key}.{i} is not an integer")),
+            );
+            i += 1;
+        }
+        assert!(!out.is_empty(), "gate spec {key} is an empty list");
+        out
+    }
+
+    fn bn_spec_bool_list(spec: &BTreeMap<String, String>, key: &str) -> Vec<bool> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while let Some(v) = spec.get(&format!("{key}.{i}")) {
+            out.push(match v.as_str() {
+                "true" => true,
+                "false" => false,
+                other => panic!("gate spec {key}.{i} is not a bool: {other}"),
+            });
+            i += 1;
+        }
+        assert!(!out.is_empty(), "gate spec {key} is an empty list");
+        out
+    }
+
+    /// An inline YAML integer list such as `chain_lengths: [8, 17, 34]`. The block
+    /// reader keeps the whole bracketed scalar at the key, so it is split here.
+    fn bn_spec_usize_inline(spec: &BTreeMap<String, String>, key: &str) -> Vec<usize> {
+        let raw = bn_spec_get(spec, key).trim();
+        let inner = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw);
+        let out: Vec<usize> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse()
+                    .unwrap_or_else(|_| panic!("gate spec {key} has a non-integer: {s}"))
+            })
+            .collect();
+        assert!(!out.is_empty(), "gate spec {key} is an empty list");
+        out
+    }
+
+    /// The G2b method constants the gate spec v8.4 moved out of the code. Every one
+    /// is read by name; none is defaulted, so a missing key is a hard error. The
+    /// `--gate-spec`/`ADR10_SPEC` path is already required by `bn_spec_required`.
+    struct BnFitRules {
+        kappa_max: f64,
+        chain_lengths: Vec<usize>,
+        chain_length_tolerance_pct: f64,
+        t_e_rel_se_max_pct: f64,
+        cold_fault_fraction_min: f64,
+        warm_fault_fraction_max: f64,
+    }
+
+    fn bn_fit_rules(spec: &BTreeMap<String, String>) -> BnFitRules {
+        BnFitRules {
+            kappa_max: bn_spec_f64(spec, "cells.G2b.fit_validity.kappa_max"),
+            chain_lengths: bn_spec_usize_inline(spec, "cells.G2b.fit_validity.chain_lengths"),
+            chain_length_tolerance_pct: bn_spec_f64(
+                spec,
+                "cells.G2b.fit_validity.chain_length_tolerance_pct",
+            ),
+            t_e_rel_se_max_pct: bn_spec_f64(spec, "cells.G2b.fit_validity.t_e_rel_se_max_pct"),
+            cold_fault_fraction_min: bn_spec_f64(
+                spec,
+                "cells.G2b.sweep_axes.huge.freshness.cold_fault_fraction_min",
+            ),
+            warm_fault_fraction_max: bn_spec_f64(
+                spec,
+                "cells.G2b.sweep_axes.huge.freshness.warm_fault_fraction_max",
+            ),
+        }
+    }
+
+    /// The LLC size from `/sys` (Linux) or `ADR10_G2B_LLC_BYTES`.
+    fn bn_llc_bytes() -> (u64, String) {
+        if let Some(v) = bn_env_usize("ADR10_G2B_LLC_BYTES") {
+            return (v as u64, "env".to_string());
+        }
+        let raw = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index3/size")
+            .expect("G2b needs ADR10_G2B_LLC_BYTES when index3/size is unreadable");
+        let raw = raw.trim();
+        let bytes = if let Some(k) = raw.strip_suffix('K') {
+            k.parse::<u64>().expect("LLC K value") * 1024
+        } else if let Some(m) = raw.strip_suffix('M') {
+            m.parse::<u64>().expect("LLC M value") * 1024 * 1024
+        } else {
+            raw.parse::<u64>().expect("LLC bytes")
+        };
+        (
+            bytes,
+            "/sys/devices/system/cpu/cpu0/cache/index3/size".to_string(),
+        )
+    }
+
+    fn bn_mem_available() -> Option<u64> {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = info.lines().find_map(|s| {
+            s.strip_prefix("MemAvailable:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })?;
+        Some(kb * 1024)
+    }
+
+    fn bn_refuse_low_memory(context: &str, need: u64) {
+        if let Some(avail) = bn_mem_available()
+            && avail < need + 300 * 1024 * 1024
+        {
+            panic!(
+                "{context}: needs {need} B plus headroom, MemAvailable {avail} B is below the bench floor"
+            );
+        }
+    }
+
+    // --- deterministic fixtures ---------------------------------------------------------
+
+    fn bn_splitmix(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn bn_base36_7(mut i: usize, out: &mut [u8], tag: u8) {
+        debug_assert_eq!(out.len(), 8);
+        out[0] = tag;
+        for pos in (1..8).rev() {
+            let d = (i % 36) as u8;
+            out[pos] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            i /= 36;
+        }
+        assert_eq!(i, 0, "field/member index exceeds the seven base36 digits");
+    }
+
+    fn bn_fill_bytes(out: &mut [u8], tag: u8, i: usize) {
+        let mut state = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(tag) << 56;
+        for chunk in out.chunks_mut(8) {
+            let word = bn_splitmix(&mut state).to_le_bytes();
+            let n = chunk.len().min(8);
+            chunk[..n].copy_from_slice(&word[..n]);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BnShape {
+        TinyHash,
+        TinySet,
+        Hash100b,
+        Set100b,
+        Bytes64k,
+    }
+
+    impl BnShape {
+        fn is_set(self) -> bool {
+            matches!(self, BnShape::TinySet | BnShape::Set100b)
+        }
+        fn member_bytes(self) -> usize {
+            match self {
+                BnShape::TinyHash | BnShape::Hash100b | BnShape::Bytes64k => 8,
+                BnShape::TinySet => 8,
+                BnShape::Set100b => 100,
+            }
+        }
+        fn value_bytes(self) -> usize {
+            match self {
+                BnShape::TinyHash => 8,
+                BnShape::TinySet => 0,
+                BnShape::Hash100b => 100,
+                BnShape::Set100b => 0,
+                BnShape::Bytes64k => 64 * 1024,
+            }
+        }
+        fn entry_bytes(self) -> usize {
+            self.member_bytes() + self.value_bytes()
+        }
+        fn name(self) -> &'static str {
+            match self {
+                BnShape::TinyHash => "tiny-field hash",
+                BnShape::TinySet => "tiny-member set",
+                BnShape::Hash100b => "100B hash",
+                BnShape::Set100b => "100B set",
+                BnShape::Bytes64k => "64KiB-entry hash",
+            }
+        }
+    }
+
+    fn bn_key_into(shape: BnShape, i: usize, out: &mut [u8]) {
+        match shape {
+            BnShape::TinyHash | BnShape::Hash100b | BnShape::Bytes64k => bn_base36_7(i, out, b'f'),
+            BnShape::TinySet => bn_base36_7(i, out, b'm'),
+            BnShape::Set100b => {
+                assert_eq!(out.len(), 100);
+                bn_base36_7(i, &mut out[..8], b'm');
+                bn_fill_bytes(&mut out[8..], b'm', i);
+            }
+        }
+    }
+
+    fn bn_key(shape: BnShape, i: usize) -> Vec<u8> {
+        let mut key = vec![0u8; shape.member_bytes()];
+        bn_key_into(shape, i, &mut key);
+        key
+    }
+
+    fn bn_value_into(shape: BnShape, i: usize, out: &mut [u8]) {
+        let len = shape.value_bytes();
+        assert_eq!(out.len(), len);
+        if len != 0 {
+            bn_fill_bytes(out, b'v', i);
+        }
+    }
+
+    fn bn_set_type() -> HashtableType {
+        fn s_key(entry: *const c_void) -> *const c_void {
+            entry
+        }
+        fn s_hash(key: *const c_void) -> u64 {
+            unsafe {
+                let s = key as *const u8;
+                super::super::hashtable_gen_hash_function(std::slice::from_raw_parts(
+                    s,
+                    entry::sds_len(s),
+                ))
+            }
+        }
+        fn s_cmp(a: *const c_void, b: *const c_void) -> i32 {
+            unsafe {
+                let (a, b) = (a as *const u8, b as *const u8);
+                let (la, lb) = (entry::sds_len(a), entry::sds_len(b));
+                if la != lb {
+                    return 1;
+                }
+                let (sa, sb) = (
+                    std::slice::from_raw_parts(a, la),
+                    std::slice::from_raw_parts(b, lb),
+                );
+                (sa != sb) as i32
+            }
+        }
+        fn s_free(entry: *mut c_void) {
+            unsafe { entry::sds_free_tmp(entry as *mut u8) };
+        }
+        HashtableType {
+            entry_get_key: Some(s_key),
+            hash_function: Some(s_hash),
+            key_compare: Some(s_cmp),
+            entry_destructor: Some(s_free),
+            snapshot_item_len: Some(SetItem::item_len),
+            snapshot_copy_range: Some(SetItem::copy_range),
+            ..HashtableType::default()
+        }
+    }
+
+    fn bn_type(shape: BnShape) -> HashtableType {
+        if shape.is_set() {
+            bn_set_type()
+        } else {
+            h_type()
+        }
+    }
+
+    unsafe fn bn_insert(shape: BnShape, tm: &mut TableMut<'_>, key: &[u8], value: &[u8]) {
+        unsafe {
+            if shape.is_set() {
+                let s = entry::sds_newlen_tmp(key);
+                match hashtable_find_position_for_insert(tm, s as *mut c_void, Intent::Probe) {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(tm, s as *mut c_void, &pos);
+                    }
+                    _ => {
+                        entry::sds_free_tmp(s);
+                        panic!("bench: duplicate set member");
+                    }
+                }
+            } else {
+                h_set(tm, key, value, entry::EXPIRY_NONE);
+            }
+        }
+    }
+
+    unsafe fn bn_srem(shape: BnShape, tm: &mut TableMut<'_>, member: &[u8]) -> bool {
+        debug_assert!(shape.is_set());
+        unsafe {
+            let s = entry::sds_newlen_tmp(member);
+            let removed = hashtable_delete(tm, s as *const c_void);
+            entry::sds_free_tmp(s);
+            removed
+        }
+    }
+
+    /// Pre-size an empty table to exactly `buckets` (a power of two) and finish the
+    /// expansion rehash. `buckets == 1` needs no pre-size (the first insert makes it).
+    unsafe fn bn_expand_to(ht: *mut Hashtable, buckets: usize) {
+        if buckets == 1 {
+            return;
+        }
+        let s = ((buckets * 32 / 5).saturating_sub(1)).max(1);
+        unsafe {
+            assert!(hashtable_expand(ht, s), "bench: explicit expand");
+            hashtable_rehash_microseconds(ht, u64::MAX);
+            assert_eq!(
+                hashtable_buckets(ht),
+                buckets,
+                "bench: pre-sized bucket count"
+            );
+            assert!(!is_rehashing(ht), "bench: the pre-size rehash settles");
+        }
+    }
+
+    fn bn_next_pow2(n: usize) -> usize {
+        if n <= 1 {
+            return 1;
+        }
+        let mut p = 1usize;
+        while p < n {
+            p *= 2;
+        }
+        p
+    }
+
+    unsafe fn bn_key_of(shape: BnShape, entry: *const c_void) -> *const u8 {
+        unsafe {
+            if shape.is_set() {
+                entry as *const u8
+            } else {
+                entry::entry_get_field(entry as *const Entry)
+            }
+        }
+    }
+
+    /// Build a settled table with `per_bucket * buckets` entries and return the
+    /// per-root-bucket entry counts and one representative field/member per bucket.
+    unsafe fn bn_build_fixed(
+        shape: BnShape,
+        buckets: usize,
+        per_bucket: usize,
+    ) -> (Box<HashtableType>, *mut Hashtable, Vec<usize>, Vec<Vec<u8>>) {
+        let mut ty = Box::new(bn_type(shape));
+        let ht = unsafe { hashtable_create(&mut *ty) };
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut tm = TableMut::__mint(ht);
+            let mut key = vec![0u8; shape.member_bytes()];
+            let mut value = vec![0u8; shape.value_bytes()];
+            bn_key_into(shape, 0, &mut key);
+            bn_value_into(shape, 0, &mut value);
+            bn_insert(shape, &mut tm, &key, &value);
+        }
+        unsafe { bn_expand_to(ht, buckets) };
+        let entries = per_bucket * buckets;
+        {
+            let _hold = PolicyHold::acquire();
+            unsafe {
+                let mut tm = TableMut::__mint(ht);
+                let mut key = vec![0u8; shape.member_bytes()];
+                let mut value = vec![0u8; shape.value_bytes()];
+                for i in 1..entries {
+                    bn_key_into(shape, i, &mut key);
+                    bn_value_into(shape, i, &mut value);
+                    bn_insert(shape, &mut tm, &key, &value);
+                }
+            }
+        }
+        unsafe {
+            assert!(!is_rehashing(ht), "bench: 486% fill does not expand");
+            assert_eq!(hashtable_buckets(ht), buckets);
+            assert_eq!(hashtable_size(ht), entries);
+        }
+        let mut counts = vec![0usize; buckets];
+        let mut first: Vec<Option<Vec<u8>>> = vec![None; buckets];
+        let mask = (buckets - 1) as u64;
+        unsafe {
+            let mut it = HashtableIterator::zeroed();
+            let it_p = &mut it as *mut HashtableIterator;
+            hashtable_init_iterator(it_p, ht, 0);
+            let mut e: *const c_void = std::ptr::null();
+            while hashtable_next(it_p, Some(&mut e)) {
+                let k = bn_key_of(shape, e);
+                let len = entry::sds_len(k);
+                let bytes = std::slice::from_raw_parts(k, len);
+                let bucket = (hashtable_gen_hash_function(bytes) & mask) as usize;
+                counts[bucket] += 1;
+                if first[bucket].is_none() {
+                    first[bucket] = Some(bytes.to_vec());
+                }
+            }
+            hashtable_cleanup_iterator(it_p);
+        }
+        let first = first
+            .into_iter()
+            .map(|k| k.unwrap_or_default())
+            .collect::<Vec<Vec<u8>>>();
+        let _longest = unsafe { hashtable_longest_bucket_chain(ht) };
+        (ty, ht, counts, first)
+    }
+
+    /// The bucket indices that hold at least one entry. A low fill (L = 8) leaves a
+    /// few Poisson-empty buckets, so the sweeps pick only populated ones.
+    fn bn_populated(counts: &[usize]) -> Vec<usize> {
+        counts
+            .iter()
+            .enumerate()
+            .filter_map(|(b, &c)| (c > 0).then_some(b))
+            .collect()
+    }
+
+    /// `k` distinct candidates, freshly shuffled from a seeded RNG each call.
+    fn bn_pick_buckets(rng: &mut u64, candidates: &[usize], k: usize) -> Vec<usize> {
+        assert!(
+            k <= candidates.len(),
+            "bench: K exceeds the populated buckets"
+        );
+        let mut idx = candidates.to_vec();
+        for i in 0..k {
+            let j = i + (bn_splitmix(rng) as usize % (idx.len() - i));
+            idx.swap(i, j);
+        }
+        idx.truncate(k);
+        idx
+    }
+
+    /// One command that writes one field/member into each chosen chain; returns the
+    /// command's captured bytes, capture time (us) and wall time.
+    ///
+    /// Each command gets a **fresh** snapshot run (attach) so the capture bits are
+    /// clear and every chosen chain is copied again (Opus Q3: re-attach between
+    /// reps). The clone is aborted rather than pumped: the bench measures the
+    /// command's synchronous capture, and pumping an 8x-LLC table per rep would
+    /// copy the whole table for no measurement gain.
+    unsafe fn bn_touch_buckets(
+        shape: BnShape,
+        ht: *mut Hashtable,
+        chosen: &[usize],
+        first: &[Vec<u8>],
+        value: &[u8],
+    ) -> (u64, u64, Duration) {
+        unsafe {
+            let _inbox = attach_ht(ht, false);
+            let (bytes, us, wall) = {
+                let mut tm = TableMut::__mint(ht);
+                reset_snapshot_metrics();
+                l1_command_begin();
+                let start = Instant::now();
+                for &b in chosen {
+                    if shape.is_set() {
+                        assert!(
+                            bn_srem(shape, &mut tm, &first[b]),
+                            "bench: the chosen set member exists"
+                        );
+                    } else {
+                        h_set(&mut tm, &first[b], value, entry::EXPIRY_NONE);
+                    }
+                }
+                let wall = start.elapsed();
+                l1_command_end();
+                let m = snapshot_metrics();
+                (m.l1_capture_max_bytes, m.l1_stall_max_us, wall)
+            };
+            abort_all();
+            (bytes, us, wall)
+        }
+    }
+
+    /// Restore the members a set command removed (outside the measured command).
+    unsafe fn bn_readd_buckets(
+        shape: BnShape,
+        ht: *mut Hashtable,
+        chosen: &[usize],
+        first: &[Vec<u8>],
+    ) {
+        if !shape.is_set() {
+            return;
+        }
+        unsafe {
+            let mut tm = TableMut::__mint(ht);
+            for &b in chosen {
+                bn_insert(shape, &mut tm, &first[b], &[]);
+            }
+        }
+    }
+
+    /// Drain a clone as the writer does (pop the inbox) without releasing the table,
+    /// so a fixed table can be attached again for the next rep.
+    fn bn_drain_clone(inbox: &Arc<super::CloneInbox>) {
+        let mut guard = 0u32;
+        while open_count() > 0 {
+            pump(Instant::now() + Duration::from_millis(5));
+            while inbox.pop().is_some() {}
+            guard += 1;
+            assert!(guard < 10_000_000, "bench: clone did not seal");
+        }
+        assert_eq!(open_count(), 0, "bench: clone sealed");
+    }
+
+    fn bn_median(mut v: Vec<f64>) -> f64 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+
+    fn bn_p999(values: &[u64]) -> u64 {
+        if values.is_empty() {
+            return 0;
+        }
+        let mut v = values.to_vec();
+        v.sort_unstable();
+        let idx = ((v.len() as f64) * 0.999).ceil() as usize;
+        v[idx.saturating_sub(1).min(v.len() - 1)]
+    }
+
+    fn bn_opt(v: Option<f64>) -> String {
+        match v {
+            Some(x) if x.is_finite() => format!("{x:.6}"),
+            _ => "null".to_string(),
+        }
+    }
+
+    // --- least squares ------------------------------------------------------------------
+
+    /// OLS for `y = a + t_c*K + t_e*N`; returns `(a, t_c, t_e)` and R².
+    fn bn_ols3(points: &[(f64, f64, f64)]) -> Option<([f64; 3], f64)> {
+        if points.len() < 3 {
+            return None;
+        }
+        let mut m = [[0.0f64; 4]; 3];
+        for &(k, n, y) in points {
+            let x = [1.0, k, n];
+            for i in 0..3 {
+                for j in 0..3 {
+                    m[i][j] += x[i] * x[j];
+                }
+                m[i][3] += x[i] * y;
+            }
+        }
+        for col in 0..3 {
+            let mut piv = col;
+            for r in (col + 1)..3 {
+                if m[r][col].abs() > m[piv][col].abs() {
+                    piv = r;
+                }
+            }
+            if m[piv][col].abs() < 1e-12 {
+                return None;
+            }
+            m.swap(col, piv);
+            let d = m[col][col];
+            for v in &mut m[col][col..] {
+                *v /= d;
+            }
+            for r in 0..3 {
+                if r != col {
+                    let f = m[r][col];
+                    let pivot = m[col];
+                    for (dst, p) in m[r][col..].iter_mut().zip(pivot[col..].iter()) {
+                        *dst -= f * *p;
+                    }
+                }
+            }
+        }
+        let coeff = [m[0][3], m[1][3], m[2][3]];
+        let ybar = points.iter().map(|p| p.2).sum::<f64>() / points.len() as f64;
+        let ss_tot: f64 = points.iter().map(|p| (p.2 - ybar).powi(2)).sum();
+        let ss_res: f64 = points
+            .iter()
+            .map(|p| {
+                let (k, n, y) = *p;
+                let pred = coeff[0] + coeff[1] * k + coeff[2] * n;
+                (y - pred).powi(2)
+            })
+            .sum();
+        let r2 = if ss_tot == 0.0 {
+            1.0
+        } else {
+            1.0 - ss_res / ss_tot
+        };
+        Some((coeff, r2))
+    }
+
+    /// Invert a 3x3 matrix by Gauss-Jordan with partial pivoting. `None` when the
+    /// design is rank-deficient.
+    fn bn_inv3(mut a: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+        let mut inv = [[0.0f64; 3]; 3];
+        for (i, row) in inv.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        for col in 0..3 {
+            let mut piv = col;
+            for r in (col + 1)..3 {
+                if a[r][col].abs() > a[piv][col].abs() {
+                    piv = r;
+                }
+            }
+            if a[piv][col].abs() < 1e-12 {
+                return None;
+            }
+            a.swap(col, piv);
+            inv.swap(col, piv);
+            let d = a[col][col];
+            for v in &mut a[col] {
+                *v /= d;
+            }
+            for v in &mut inv[col] {
+                *v /= d;
+            }
+            for r in 0..3 {
+                if r == col {
+                    continue;
+                }
+                let f = a[r][col];
+                for c in 0..3 {
+                    a[r][c] -= f * a[col][c];
+                    inv[r][c] -= f * inv[col][c];
+                }
+            }
+        }
+        Some(inv)
+    }
+
+    /// OLS for `y = a + t_c*K + t_e*N`, returning `(coeff, r2, coeff_se)`. The
+    /// standard error is `sqrt(SS_res/(n-3) * (X'X)^-1_ii)`; it is published for
+    /// `t_c` and `t_e` so the rig can see how loosely the rate is identified.
+    fn bn_ols3_full(points: &[(f64, f64, f64)]) -> Option<([f64; 3], f64, [f64; 3])> {
+        if points.len() < 4 {
+            return None;
+        }
+        let mut xtx = [[0.0f64; 3]; 3];
+        let mut xty = [0.0f64; 3];
+        for &(k, n, y) in points {
+            let x = [1.0, k, n];
+            for i in 0..3 {
+                for j in 0..3 {
+                    xtx[i][j] += x[i] * x[j];
+                }
+                xty[i] += x[i] * y;
+            }
+        }
+        let inv = bn_inv3(xtx)?;
+        let mut coeff = [0.0f64; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                coeff[i] += inv[i][j] * xty[j];
+            }
+        }
+        let ybar = points.iter().map(|p| p.2).sum::<f64>() / points.len() as f64;
+        let ss_tot: f64 = points.iter().map(|p| (p.2 - ybar).powi(2)).sum();
+        let ss_res: f64 = points
+            .iter()
+            .map(|p| {
+                let (k, n, y) = *p;
+                (y - (coeff[0] + coeff[1] * k + coeff[2] * n)).powi(2)
+            })
+            .sum();
+        let r2 = if ss_tot == 0.0 {
+            1.0
+        } else {
+            1.0 - ss_res / ss_tot
+        };
+        let dof = points.len() as f64 - 3.0;
+        let var = if dof > 0.0 { ss_res / dof } else { f64::NAN };
+        let se = [
+            (var * inv[0][0]).sqrt(),
+            (var * inv[1][1]).sqrt(),
+            (var * inv[2][2]).sqrt(),
+        ];
+        Some((coeff, r2, se))
+    }
+
+    /// `n_source` (gate-spec v8.4): the fit uses the MEASURED N, and the nominal
+    /// N is `K*L`. Returns `(N_for_fit, nominal_N, measured/nominal)` so the raw
+    /// JSON can report the ratio per point.
+    fn bn_n_source(measured_n: f64, l: usize, k: usize) -> (f64, f64, f64) {
+        let nominal_n = (l * k) as f64;
+        let ratio = if nominal_n > 0.0 {
+            measured_n / nominal_n
+        } else {
+            f64::NAN
+        };
+        (measured_n, nominal_n, ratio)
+    }
+
+    /// VIF of each non-intercept column of `[1, K, N]`. With two centred
+    /// regressors both VIFs are `1/(1-r^2)` where `r` is their correlation.
+    fn bn_vif(points: &[(f64, f64, f64)]) -> Option<[f64; 2]> {
+        if points.len() < 3 {
+            return None;
+        }
+        let n = points.len() as f64;
+        let kbar = points.iter().map(|p| p.0).sum::<f64>() / n;
+        let nbar = points.iter().map(|p| p.1).sum::<f64>() / n;
+        let mut skk = 0.0;
+        let mut snn = 0.0;
+        let mut skn = 0.0;
+        for p in points {
+            let dk = p.0 - kbar;
+            let dn = p.1 - nbar;
+            skk += dk * dk;
+            snn += dn * dn;
+            skn += dk * dn;
+        }
+        if skk <= 0.0 || snn <= 0.0 {
+            return None;
+        }
+        let r = skn / (skk.sqrt() * snn.sqrt());
+        let denom = 1.0 - r * r;
+        if denom <= 0.0 || !denom.is_finite() {
+            return Some([f64::INFINITY, f64::INFINITY]);
+        }
+        Some([1.0 / denom, 1.0 / denom])
+    }
+
+    /// Per-axis half-slope ratio (v8.1): split at the median of `axis`, fit the full
+    /// model on each half, compare the `coeff` coefficient.
+    fn bn_half_slope_ratio(points: &[(f64, f64, f64)], axis: usize, coeff: usize) -> Option<f64> {
+        let mut vals: Vec<f64> = points
+            .iter()
+            .map(|p| if axis == 0 { p.0 } else { p.1 })
+            .collect();
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = vals[vals.len() / 2];
+        let (mut lo, mut hi) = (Vec::new(), Vec::new());
+        for p in points {
+            let v = if axis == 0 { p.0 } else { p.1 };
+            if v <= median {
+                lo.push(*p);
+            } else {
+                hi.push(*p);
+            }
+        }
+        if lo.len() < 3 || hi.len() < 3 {
+            return None;
+        }
+        let (a, _) = bn_ols3(&lo)?;
+        let (b, _) = bn_ols3(&hi)?;
+        let (slo, shi) = (a[coeff], b[coeff]);
+        let (mn, mx) = if slo < shi { (slo, shi) } else { (shi, slo) };
+        if mn <= 0.0 || !mx.is_finite() {
+            return None;
+        }
+        Some(mx / mn)
+    }
+
+    /// Eigenvalues of a symmetric 3x3 matrix (trigonometric closed form). Used for the
+    /// scaled condition number of the `[1, K, N]` design matrix.
+    fn bn_eig3_sym(a: [[f64; 3]; 3]) -> [f64; 3] {
+        let p1 = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
+        if p1 <= 1e-30 {
+            return [a[0][0], a[1][1], a[2][2]];
+        }
+        let q = (a[0][0] + a[1][1] + a[2][2]) / 3.0;
+        let p2 = (a[0][0] - q).powi(2) + (a[1][1] - q).powi(2) + (a[2][2] - q).powi(2) + 2.0 * p1;
+        let p = (p2 / 6.0).sqrt();
+        if p <= 0.0 || !p.is_finite() {
+            return [q, q, q];
+        }
+        let b = [
+            [(a[0][0] - q) / p, a[0][1] / p, a[0][2] / p],
+            [a[1][0] / p, (a[1][1] - q) / p, a[1][2] / p],
+            [a[2][0] / p, a[2][1] / p, (a[2][2] - q) / p],
+        ];
+        let det = b[0][0] * (b[1][1] * b[2][2] - b[1][2] * b[2][1])
+            - b[0][1] * (b[1][0] * b[2][2] - b[1][2] * b[2][0])
+            + b[0][2] * (b[1][0] * b[2][1] - b[1][1] * b[2][0]);
+        let r = (det / 2.0).clamp(-1.0, 1.0);
+        let phi = r.acos() / 3.0;
+        let e1 = q + 2.0 * p * phi.cos();
+        let e3 = q + 2.0 * p * (phi + 2.0 * std::f64::consts::PI / 3.0).cos();
+        let e2 = 3.0 * q - e1 - e3;
+        [e1, e2, e3]
+    }
+
+    /// Standardised condition number of the `[1, K, N]` design matrix (Fable batch
+    /// 2026-11-26 §4.1). The intercept column is kept and scaled to unit norm; each
+    /// other column is centred (its mean removed) and then scaled to unit L2 norm.
+    /// Centring matters: un-centred K and N are positive with large means, so they
+    /// are nearly parallel to the intercept and κ exceeds 1e3 from scale alone; a
+    /// rank-deficient design (the pre-fix fixed-fill sweep, where N = L*K) still
+    /// gives infinity.
+    fn bn_condition_number(points: &[(f64, f64, f64)]) -> Option<f64> {
+        if points.len() < 3 {
+            return None;
+        }
+        let n = points.len() as f64;
+        let kbar = points.iter().map(|p| p.0).sum::<f64>() / n;
+        let nbar = points.iter().map(|p| p.1).sum::<f64>() / n;
+        let nk = points
+            .iter()
+            .map(|p| (p.0 - kbar).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let nn = points
+            .iter()
+            .map(|p| (p.1 - nbar).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if nk <= 0.0 || nn <= 0.0 {
+            return None;
+        }
+        let norm0 = n.sqrt();
+        let mut g = [[0.0f64; 3]; 3];
+        for &(k, nv, _) in points {
+            let x = [1.0 / norm0, (k - kbar) / nk, (nv - nbar) / nn];
+            for i in 0..3 {
+                for j in 0..3 {
+                    g[i][j] += x[i] * x[j];
+                }
+            }
+        }
+        let ev = bn_eig3_sym(g);
+        let mut lo = f64::INFINITY;
+        let mut hi = 0.0f64;
+        for v in ev {
+            if v > hi {
+                hi = v;
+            }
+            if v < lo {
+                lo = v;
+            }
+        }
+        if !lo.is_finite() || lo <= 0.0 || !hi.is_finite() {
+            return Some(f64::INFINITY);
+        }
+        Some((hi / lo).sqrt())
+    }
+
+    /// Fable batch 2026-11-26 §4.3: a built table's measured mean chain length
+    /// (its entries / its populated buckets) must lie within `tol_pct` of the
+    /// target L, otherwise the design's N = L*K premise has silently collapsed.
+    fn bn_chain_length_verified(measured: f64, target: usize, tol_pct: f64) -> bool {
+        let tol = tol_pct / 100.0;
+        let lo = (1.0 - tol) * target as f64;
+        let hi = (1.0 + tol) * target as f64;
+        measured.is_finite() && measured >= lo && measured <= hi
+    }
+
+    /// Per-point guard (Opus 4e-2b §B1): for K >= 16 the measured mean chain
+    /// length must be within `tol_pct` of the design's K*L entries. Below K = 16
+    /// the capture is too small for a 10 % bound to be meaningful, so it is skipped.
+    fn bn_point_chain_verified(mean_n: f64, k: usize, l: usize, tol_pct: f64) -> bool {
+        if k < 16 {
+            return true;
+        }
+        let target = (k * l) as f64;
+        mean_n.is_finite() && target > 0.0 && ((mean_n - target).abs() / target) <= tol_pct / 100.0
+    }
+
+    // The G2b ladders this bench is written for (gate-spec v8.3). The run functions
+    // check the ladder they read from the spec against these, and
+    // `g2b_ladders_match_the_gate_spec` reads the spec file independently and checks
+    // it against the same values. This replaces the old self-comparing asserts.
+    const G2B_HUGE_MIB: &[usize] = &[4, 8, 16];
+    const G2B_BYTE_MB: &[usize] = &[2, 4, 8, 16];
+    const G2B_SIGMA_MIB: &[usize] = &[16, 8, 4];
+    const G2B_DIRECT_K: &[usize] = &[1, 10, 100, 1000];
+    const G2B_DIRECT_MID: &[bool] = &[false, true];
+
+    /// The rate-fit validity decision for `time = a + t_c*K + t_e*N` (Fable batch
+    /// 2026-11-26 §4). Extracted so the three addendum rules have deterministic
+    /// unit-test REDs.
+    #[allow(clippy::too_many_arguments)]
+    fn bn_rate_reason(
+        a: Option<f64>,
+        t_c: Option<f64>,
+        t_e: Option<f64>,
+        r2: Option<f64>,
+        cond: Option<f64>,
+        chains_ok: bool,
+        per_l_ok: bool,
+        r2_min: f64,
+        intercept_min: f64,
+        kappa_max: f64,
+        t_e_rel_se_pct: Option<f64>,
+        t_e_rel_se_max_pct: f64,
+    ) -> &'static str {
+        if a.is_none() {
+            "rank_deficient"
+        } else if !chains_ok {
+            // §4.3: the real chain lengths collapsed, so N = L*K is not the design.
+            "chain_length_unverified"
+        } else if cond.is_none_or(|c| c > kappa_max) {
+            "ill_conditioned"
+        } else if t_c.unwrap_or(0.0) < 0.0 || t_e.unwrap_or(0.0) < 0.0 {
+            // §4.2: a negative per-key/per-entry rate is not physical.
+            "negative_rate"
+        } else if t_e_rel_se_pct.is_some_and(|p| p > t_e_rel_se_max_pct) {
+            // v8.4: t_e is too loosely identified to feed a published bound.
+            "t_e_se"
+        } else if r2.unwrap_or(0.0) < r2_min {
+            "low_r2"
+        } else if a.unwrap_or(f64::NEG_INFINITY) <= intercept_min {
+            "negative_intercept"
+        } else if !per_l_ok {
+            // The v8.1 half-slope check is applied per chain length L (the global
+            // K/N split is unstable once N = L*K by design).
+            "half_slope_per_L"
+        } else {
+            "ok"
+        }
+    }
+
+    #[test]
+    fn g2b_rate_validity_rules() {
+        // §4.1: the standardised (centred, unit-norm) design keeps κ below 1e3 even
+        // though K and N have different raw scales and nonzero means; an un-centred
+        // design would exceed the threshold from scale alone.
+        let mut design = Vec::new();
+        for &l in &[8.0f64, 17.0, 34.0] {
+            for &k in &[1.0f64, 64.0, 1024.0] {
+                design.push((k, l * k, 1.0 + 0.001 * k + 0.00001 * (l * k)));
+            }
+        }
+        let cond = bn_condition_number(&design).expect("condition number");
+        assert!(
+            cond < 1e3,
+            "standardised condition number must stay below 1e3, got {cond}"
+        );
+        // §4.3: the measured mean chain length must lie within 10% of the target L.
+        assert!(bn_chain_length_verified(8.0027, 8, 10.0));
+        assert!(bn_chain_length_verified(17.0, 17, 10.0));
+        assert!(bn_chain_length_verified(34.0, 34, 10.0));
+        assert!(
+            !bn_chain_length_verified(12.0, 8, 10.0),
+            "12 is outside 10% of 8"
+        );
+        // §4.2: a negative t_c or t_e invalidates the fit; §4.3: an unverified chain
+        // length invalidates it before any rate is published.
+        let reason = |t_c: f64, t_e: f64, chains_ok: bool| {
+            bn_rate_reason(
+                Some(1.0),
+                Some(t_c),
+                Some(t_e),
+                Some(0.99),
+                Some(4.0),
+                chains_ok,
+                true,
+                0.98,
+                -0.5,
+                1000.0,
+                None,
+                15.0,
+            )
+        };
+        assert_eq!(reason(0.5, 0.0001, true), "ok");
+        assert_eq!(
+            reason(-0.5, 0.0001, true),
+            "negative_rate",
+            "a negative t_c must invalidate the fit"
+        );
+        assert_eq!(
+            reason(0.5, -0.0001, true),
+            "negative_rate",
+            "a negative t_e must invalidate the fit"
+        );
+        assert_eq!(
+            reason(0.5, 0.0001, false),
+            "chain_length_unverified",
+            "an unverified chain length must invalidate the fit"
+        );
+    }
+
+    #[test]
+    fn g2b_page_size_follows_thp() {
+        // The sysfs line brackets the selected policy.
+        assert_eq!(
+            bn_page_size_for_thp(bn_thp_selected("always [madvise] never\n")),
+            BN_PAGE_SIZE_4K
+        );
+        assert_eq!(
+            bn_page_size_for_thp(bn_thp_selected("[always] madvise never\n")),
+            BN_PAGE_SIZE_2M,
+            "THP=always must use 2 MiB pages"
+        );
+        assert_eq!(
+            bn_page_size_for_thp(bn_thp_selected("always madvise [never]\n")),
+            BN_PAGE_SIZE_4K
+        );
+        assert_eq!(
+            bn_page_size_for_thp(bn_thp_selected("[always] madvise [never]\n")),
+            BN_PAGE_SIZE_2M
+        );
+    }
+
+    #[test]
+    fn g2b_point_chain_verified() {
+        // K >= 16: the measured mean N must be within 10 % of K*L.
+        assert!(bn_point_chain_verified(16.0 * 8.0, 16, 8, 10.0));
+        assert!(bn_point_chain_verified((16.0 * 8.0) * 1.09, 16, 8, 10.0));
+        assert!(
+            !bn_point_chain_verified((16.0 * 8.0) * 1.11, 16, 8, 10.0),
+            "a mean N 11% off K*L must be unverified"
+        );
+        assert!(!bn_point_chain_verified((16.0 * 8.0) * 0.89, 16, 8, 10.0)); // K < 16 is not gated.
+        assert!(bn_point_chain_verified(999.0, 15, 8, 10.0));
+    }
+
+    #[test]
+    fn g2b_method_constants_from_spec() {
+        // Every v8.4 method constant is read from its named key. The synthetic map
+        // deliberately holds values that differ from the old in-code defaults, so a
+        // hard-coded constant fails here.
+        let mut spec = BTreeMap::new();
+        spec.insert(
+            "cells.G2b.fit_validity.kappa_max".to_string(),
+            "7".to_string(),
+        );
+        spec.insert(
+            "cells.G2b.fit_validity.chain_lengths".to_string(),
+            "[3, 5, 7]".to_string(),
+        );
+        spec.insert(
+            "cells.G2b.fit_validity.chain_length_tolerance_pct".to_string(),
+            "3".to_string(),
+        );
+        spec.insert(
+            "cells.G2b.fit_validity.t_e_rel_se_max_pct".to_string(),
+            "9".to_string(),
+        );
+        spec.insert(
+            "cells.G2b.sweep_axes.huge.freshness.cold_fault_fraction_min".to_string(),
+            "0.5".to_string(),
+        );
+        spec.insert(
+            "cells.G2b.sweep_axes.huge.freshness.warm_fault_fraction_max".to_string(),
+            "0.4".to_string(),
+        );
+        let rules = bn_fit_rules(&spec);
+        assert_eq!(rules.kappa_max, 7.0, "kappa_max must come from the spec");
+        assert_eq!(rules.chain_lengths, vec![3, 5, 7]);
+        assert_eq!(rules.chain_length_tolerance_pct, 3.0);
+        assert_eq!(rules.t_e_rel_se_max_pct, 9.0);
+        assert_eq!(rules.cold_fault_fraction_min, 0.5);
+        assert_eq!(rules.warm_fault_fraction_max, 0.4);
+    }
+
+    #[test]
+    fn g2b_fit_uses_measured_n() {
+        // n_source: the fit's N is the measured N, not K*L; the nominal and the
+        // measured/nominal ratio are reported beside it.
+        let (fit_n, nominal_n, ratio) = bn_n_source(120.0, 8, 16);
+        assert_eq!(fit_n, 120.0, "the fit uses the measured N");
+        assert_eq!(nominal_n, 128.0, "nominal N = K*L");
+        assert!((ratio - 120.0 / 128.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn g2b_t_e_rel_se_rule() {
+        let reason = |t_e_rel_se_pct: f64| {
+            bn_rate_reason(
+                Some(1.0),
+                Some(0.5),
+                Some(0.0001),
+                Some(0.99),
+                Some(4.0),
+                true,
+                true,
+                0.98,
+                -0.5,
+                1000.0,
+                Some(t_e_rel_se_pct),
+                15.0,
+            )
+        };
+        assert_eq!(reason(5.0), "ok");
+        assert_eq!(reason(15.0), "ok", "exactly the maximum is allowed");
+        assert_eq!(
+            reason(16.0),
+            "t_e_se",
+            "100*se(t_e)/t_e above the max invalidates the fit"
+        );
+    }
+
+    #[test]
+    fn g2b_top_level_rates_gate() {
+        // top_level_rates: a top-level value is published only when every shape's
+        // fit is valid; otherwise the first invalid shape names the reason.
+        assert!(bn_shape_invalid_reason(&[("h", true), ("s", true)]).is_none());
+        assert_eq!(
+            bn_shape_invalid_reason(&[("h", false), ("s", true)]).as_deref(),
+            Some("shape_invalid:h"),
+            "an invalid shape must block the top-level rate"
+        );
+        assert_eq!(
+            bn_shape_invalid_reason(&[("h", true), ("s", false)]).as_deref(),
+            Some("shape_invalid:s"),
+            "an invalid shape must block the top-level rate"
+        );
+    }
+
+    #[test]
+    fn g2b_warm_median_null() {
+        // The legacy warm_median_ms is null whenever the warm object is null.
+        assert_eq!(
+            bn_warm_median(false, 12.5),
+            None,
+            "an invalid warm must null warm_median_ms"
+        );
+        assert_eq!(bn_warm_median(true, 12.5), Some(12.5));
+    }
+
+    #[test]
+    fn g2b_byte_sweep_faults_serialized() {
+        // The byte sweep's per-rep fault delta must reach the JSON.
+        let point = bn_byte_point_json(2.0, 3, 7, 1.5, 0.25, Some(4097));
+        assert!(
+            point.contains("\"minor_faults\":4097.000000"),
+            "the byte-sweep point must serialise its fault delta: {point}"
+        );
+        assert!(point.contains("\"target_mb\":2.0"));
+    }
+
+    #[test]
+    fn g2b_coefficient_standard_errors() {
+        // An exact plane has zero residual variance, so every SE is zero.
+        let mut exact = Vec::new();
+        for &l in &[8.0f64, 17.0, 34.0] {
+            for &k in &[1.0f64, 4.0, 16.0, 64.0] {
+                exact.push((k, l * k, 1.0 + 0.5 * k + 0.001 * (l * k)));
+            }
+        }
+        let (_, r2, se) = bn_ols3_full(&exact).expect("exact fit");
+        assert!((r2 - 1.0).abs() < 1e-12, "the exact plane has R² = 1");
+        assert!(
+            se.iter().all(|s| *s < 1e-9),
+            "exact fit has zero SE: {se:?}"
+        );
+
+        // One perturbed point gives a positive residual variance and SEs.
+        let mut noisy = exact.clone();
+        noisy[5].2 += 0.25;
+        let (_, r2n, sen) = bn_ols3_full(&noisy).expect("noisy fit");
+        assert!(r2n < 1.0, "the perturbed plane has R² < 1");
+        assert!(
+            sen[1] > 0.0 && sen[1].is_finite(),
+            "t_c SE is positive and finite: {sen:?}"
+        );
+        assert!(
+            sen[2] > 0.0 && sen[2].is_finite(),
+            "t_e SE is positive and finite: {sen:?}"
+        );
+    }
+
+    #[test]
+    fn g2b_warm_freshness_publication() {
+        // A host that cannot count faults never publishes warm as valid.
+        assert_eq!(
+            bn_warm_publication(None, 2.0),
+            (false, "freshness_unverified"),
+            "an unverified warm capture must not be published as valid"
+        );
+        // A measured, actually warm capture is valid.
+        assert_eq!(
+            bn_warm_publication(Some(&[0.0, 0.0, 1.0]), 2.0),
+            (true, "ok")
+        );
+        // A measured capture that faulted its pages is not warm; never publish it.
+        assert_eq!(
+            bn_warm_publication(Some(&[0.0, 1025.0]), 51.2),
+            (false, "warm_not_fresh")
+        );
+    }
+
+    fn bn_test_spec_path() -> Option<String> {
+        if let Some(p) = bn_env("ADR10_SPEC") {
+            return Some(p);
+        }
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../artifacts/adr-0010/c/step4/gate-spec.md");
+        p.exists().then(|| p.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn g2b_ladders_match_the_gate_spec() {
+        let Some(path) = bn_test_spec_path() else {
+            eprintln!(
+                "g2b_ladders_match_the_gate_spec: no gate spec (set ADR10_SPEC or run in the \
+                 rig checkout); skipped"
+            );
+            return;
+        };
+        let spec = bn_spec(&path);
+        assert_eq!(
+            bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.huge.mib"),
+            G2B_HUGE_MIB,
+            "the gate spec's huge ladder is the bench's huge ladder"
+        );
+        assert_eq!(
+            bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.bytes.mb"),
+            G2B_BYTE_MB,
+            "the gate spec's byte ladder is the bench's byte ladder"
+        );
+        assert_eq!(
+            bn_spec_usize_list(&spec, "cells.G2b.two_chain.sigma_mib"),
+            G2B_SIGMA_MIB,
+            "the gate spec's two_chain ladder is the bench's sigma ladder"
+        );
+        assert_eq!(
+            bn_spec_usize_list(&spec, "cells.G2b.direct_checks.k_fields"),
+            G2B_DIRECT_K,
+            "the gate spec's direct k levels are the bench's k levels"
+        );
+        assert_eq!(
+            bn_spec_bool_list(&spec, "cells.G2b.direct_checks.mid_rehash"),
+            G2B_DIRECT_MID,
+            "the gate spec's mid-rehash levels are the bench's levels"
+        );
+    }
+
+    /// Half-slope ratio of a two-parameter `y = a + s*x` fit, split at the median of
+    /// `axis`. Used per chain-length table (within one L the model reduces to a line in
+    /// K, because N = L*K).
+    fn bn_half_slope_linear(points: &[(f64, f64, f64)], axis: usize) -> Option<f64> {
+        if points.len() < 4 {
+            return None;
+        }
+        let x = |p: &(f64, f64, f64)| if axis == 0 { p.0 } else { p.1 };
+        let mut vals: Vec<f64> = points.iter().map(x).collect();
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = vals[(vals.len() - 1) / 2];
+        let (mut lo, mut hi) = (Vec::new(), Vec::new());
+        for p in points {
+            let pair = (x(p), p.2);
+            if x(p) <= median {
+                lo.push(pair);
+            } else {
+                hi.push(pair);
+            }
+        }
+        if lo.len() < 2 || hi.len() < 2 {
+            return None;
+        }
+        let (slo, _, _) = bn_linear(&lo)?;
+        let (shi, _, _) = bn_linear(&hi)?;
+        if slo <= 0.0 || shi <= 0.0 || !slo.is_finite() || !shi.is_finite() {
+            return None;
+        }
+        Some(slo.max(shi) / slo.min(shi))
+    }
+
+    fn bn_linear(points: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+        if points.len() < 2 {
+            return None;
+        }
+        let n = points.len() as f64;
+        let sx: f64 = points.iter().map(|p| p.0).sum();
+        let sy: f64 = points.iter().map(|p| p.1).sum();
+        let sxx: f64 = points.iter().map(|p| p.0 * p.0).sum();
+        let sxy: f64 = points.iter().map(|p| p.0 * p.1).sum();
+        let denom = n * sxx - sx * sx;
+        if denom.abs() < 1e-12 {
+            return None;
+        }
+        let slope = (n * sxy - sx * sy) / denom;
+        let intercept = (sy - slope * sx) / n;
+        let ybar = sy / n;
+        let ss_tot: f64 = points.iter().map(|p| (p.1 - ybar).powi(2)).sum();
+        let ss_res: f64 = points
+            .iter()
+            .map(|p| (p.1 - (slope * p.0 + intercept)).powi(2))
+            .sum();
+        let r2 = if ss_tot == 0.0 {
+            1.0
+        } else {
+            1.0 - ss_res / ss_tot
+        };
+        Some((slope, intercept, r2))
+    }
+
+    // --- G2b: rates ---------------------------------------------------------------------
+
+    struct BnRateFit {
+        json: String,
+        a_ms: Option<f64>,
+        t_c_ms: Option<f64>,
+        t_e_ms: Option<f64>,
+        valid: bool,
+        reason: String,
+        n_lo: f64,
+        n_hi: f64,
+    }
+
+    fn bn_parse_list(name: &str, default: &str) -> Vec<usize> {
+        bn_env(name)
+            .unwrap_or_else(|| default.to_string())
+            .split(',')
+            .map(|s| s.trim().parse().expect("integer list value"))
+            .collect()
+    }
+
+    /// G2b rate table for one chain length `l`: a settled table of `l * buckets`
+    /// entries whose bucket count is chosen so the table payload is >= 8x LLC and
+    /// comparable across the three L values (ruling 2).
+    fn bn_rate_buckets(target_bytes: u64, entry_bytes: u64, l: usize) -> usize {
+        let need_entries = target_bytes.div_ceil(entry_bytes.max(1)).max(1);
+        let per = (need_entries as usize).div_ceil(l).max(1);
+        bn_next_pow2(per).max(64)
+    }
+
+    /// The 2-D (K, L) rate method: the chain lengths L from
+    /// `cells.G2b.fit_validity.chain_lengths`, each table at least the spec LLC
+    /// factor with comparable bytes, K swept on every table. The fit of
+    /// time = a + t_c*K + t_e*N runs on the per-(K, L) measured-N medians; the
+    /// scaled condition number of [1, K, N] must be at most `kappa_max`.
+    fn bn_run_rate_shape(
+        shape: BnShape,
+        spec: &BTreeMap<String, String>,
+        llc_bytes: u64,
+        reps: usize,
+    ) -> BnRateFit {
+        let rules = bn_fit_rules(spec);
+        let chain_lengths = rules.chain_lengths.clone();
+        let allocator_mode = bn_section_cold();
+        let factor = bn_spec_f64(spec, "cells.G2b.fit_validity.table_llc_factor_min");
+        let target_bytes = (factor as u64).saturating_mul(llc_bytes);
+        let entry_bytes = shape.entry_bytes().max(1) as u64;
+        let levels = bn_parse_list("ADR10_G2B_K_LEVELS", "1,4,16,64,256,1024");
+
+        let mut raw_points = Vec::new();
+        let mut fit_points_json = Vec::new();
+        let mut tables_json = Vec::new();
+        let mut cells: Vec<(f64, f64, f64, f64)> = Vec::new(); // (L, K, measured N, median ms)
+        let mut by_l: BTreeMap<usize, Vec<(f64, f64, f64)>> = BTreeMap::new();
+        let mut chains_ok = true;
+        let mut point_chains_ok = true;
+        let mut n_lo = f64::INFINITY;
+        let mut n_hi = 0.0f64;
+
+        for &l in &chain_lengths {
+            let buckets = bn_rate_buckets(target_bytes, entry_bytes, l);
+            let entries = (l as u64).saturating_mul(buckets as u64);
+            let payload = entries.saturating_mul(entry_bytes);
+            assert!(
+                payload >= target_bytes,
+                "g2b: the L={l} table payload {payload} B is below the {factor}x LLC floor {target_bytes} B"
+            );
+            let approx = entries.saturating_mul(entry_bytes + 64);
+            bn_refuse_low_memory("g2b rate table", approx);
+            let (_ty, ht, counts, first) = unsafe { bn_build_fixed(shape, buckets, l) };
+            let populated = bn_populated(&counts);
+            assert!(
+                !populated.is_empty(),
+                "g2b: the L={l} table has no populated bucket"
+            );
+            let mut value = vec![0u8; shape.value_bytes()];
+            bn_value_into(shape, 0, &mut value);
+            // §4.3: the measured mean chain length is the table's entries over its
+            // populated buckets; it must stay within the spec tolerance of L.
+            let measured_mean_chain = entries as f64 / populated.len() as f64;
+            let chain_ok =
+                bn_chain_length_verified(measured_mean_chain, l, rules.chain_length_tolerance_pct);
+            chains_ok &= chain_ok;
+            tables_json.push(format!(
+                "{{\"L\":{l},\"buckets\":{buckets},\"populated_buckets\":{},\"entries\":{},\"entry_bytes\":{entry_bytes},\"payload_bytes\":{payload},\"measured_mean_chain_length\":{measured_mean_chain:.6},\"chain_length_target\":{l},\"chain_length_verified\":{chain_ok}}}",
+                populated.len(),
+                l * buckets
+            ));
+            let mut used_ks = Vec::new();
+            for &k in &levels {
+                if k == 0 || k > populated.len() {
+                    continue;
+                }
+                used_ks.push(k);
+                let mut ns = Vec::new();
+                let mut mss = Vec::new();
+                for rep in 0..reps {
+                    let mut r = 0x0ad1_0002_0000_0000u64
+                        ^ ((l as u64) << 40)
+                        ^ ((k as u64) << 20)
+                        ^ rep as u64;
+                    let chosen = bn_pick_buckets(&mut r, &populated, k);
+                    let n: usize = chosen.iter().map(|&b| counts[b]).sum();
+                    let (bytes, us, wall) =
+                        unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
+                    assert!(bytes > 0, "g2b: the capture copied the crafted chain(s)");
+                    assert!(us > 0, "g2b: the L1 capture is timed");
+                    assert!(!wall.is_zero(), "g2b: the command ran");
+                    unsafe { bn_readd_buckets(shape, ht, &chosen, &first) };
+                    let ms = us as f64 / 1000.0;
+                    n_lo = n_lo.min(n as f64);
+                    n_hi = n_hi.max(n as f64);
+                    ns.push(n as f64);
+                    mss.push(ms);
+                    raw_points.push(format!(
+                        "{{\"rep\":{rep},\"L\":{l},\"K\":{k},\"N\":{n},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6},\"command_wall_ms\":{:.6}}}",
+                        bytes as f64 / (1024.0 * 1024.0),
+                        wall.as_secs_f64() * 1000.0
+                    ));
+                }
+                // Opus 4e-2b §B1: for K >= 16 the measured mean N must be within
+                // the spec tolerance of the design's K*L, or the chain length
+                // collapsed.
+                let mean_n = ns.iter().sum::<f64>() / ns.len().max(1) as f64;
+                let point_ok =
+                    bn_point_chain_verified(mean_n, k, l, rules.chain_length_tolerance_pct);
+                point_chains_ok &= point_ok;
+                let median_n = bn_median(ns);
+                let median_ms = bn_median(mss);
+                // v8.4 n_source: the fit uses the MEASURED N; nominal N = K*L and
+                // the measured/nominal ratio are reported per point.
+                let (fit_n, nominal_n, measured_over_nominal) = bn_n_source(median_n, l, k);
+                cells.push((l as f64, k as f64, fit_n, median_ms));
+                by_l.entry(l)
+                    .or_default()
+                    .push((k as f64, fit_n, median_ms));
+                fit_points_json.push(format!(
+                    "{{\"L\":{l},\"K\":{k},\"N_measured\":{fit_n:.6},\"N_nominal\":{nominal_n:.6},\"measured_over_nominal\":{measured_over_nominal:.6},\"median_ms\":{median_ms:.6}}}"
+                ));
+            }
+            assert!(
+                !used_ks.is_empty(),
+                "g2b: the L={l} table has no usable K level"
+            );
+            unsafe { hashtable_release(ht) };
+        }
+
+        chains_ok &= point_chains_ok;
+
+        let fit_points: Vec<(f64, f64, f64)> = cells.iter().map(|c| (c.1, c.2, c.3)).collect();
+        let fit = bn_ols3_full(&fit_points);
+        let r2_min = bn_spec_f64(spec, "cells.G2b.fit_validity.r2_min");
+        let intercept_min = bn_spec_f64(spec, "cells.G2b.fit_validity.intercept_min_ms");
+        let ratio_max = bn_spec_f64(spec, "cells.G2b.fit_validity.half_slope_ratio_max");
+        let (a, t_c, t_e, r2, se) = match fit {
+            Some((coeff, r2, se)) => (
+                Some(coeff[0]),
+                Some(coeff[1]),
+                Some(coeff[2]),
+                Some(r2),
+                Some(se),
+            ),
+            None => (None, None, None, None, None),
+        };
+        let a_se = se.map(|s| s[0]);
+        let t_c_se = se.map(|s| s[1]);
+        let t_e_se = se.map(|s| s[2]);
+        // v8.4 t_e_rel_se_rule: 100*se(t_e)/t_e, defined only for a positive t_e.
+        let t_e_rel_se_pct = match (t_e, t_e_se) {
+            (Some(te), Some(sep)) if te > 0.0 && sep.is_finite() => Some(100.0 * sep / te),
+            _ => None,
+        };
+        let vif = bn_vif(&fit_points);
+        let cond = bn_condition_number(&fit_points);
+        let hs_k = bn_half_slope_ratio(&fit_points, 0, 1);
+        let hs_n = bn_half_slope_ratio(&fit_points, 1, 2);
+        let per_l: Vec<(usize, Option<f64>)> = by_l
+            .iter()
+            .map(|(&l, pts)| (l, bn_half_slope_linear(pts, 0)))
+            .collect();
+        let per_l_ok = per_l
+            .iter()
+            .all(|(_, r)| matches!(r, Some(x) if *x <= ratio_max));
+        let reason = bn_rate_reason(
+            a,
+            t_c,
+            t_e,
+            r2,
+            cond,
+            chains_ok,
+            per_l_ok,
+            r2_min,
+            intercept_min,
+            rules.kappa_max,
+            t_e_rel_se_pct,
+            rules.t_e_rel_se_max_pct,
+        );
+        let valid = reason == "ok";
+        let per_l_json = per_l
+            .iter()
+            .map(|(l, r)| format!("{{\"L\":{l},\"half_slope_ratio_K\":{}}}", bn_opt(*r)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(
+            "{{\"shape\":\"{}\",\"method\":\"2d_K_L\",\"table_llc_factor\":{factor:.3},\"allocator_mode\":\"{allocator_mode}\",\"tables\":[{}],\"fit_points\":[{}],\"points\":[{}],\"fit\":{{\"n_source\":\"measured\",\"a_ms\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"a_se_ms\":{},\"t_c_se_ms\":{},\"t_e_se_ms\":{},\"vif_K\":{},\"vif_N\":{},\"t_e_rel_se_pct\":{},\"t_e_rel_se_max_pct\":{},\"r2\":{},\"condition_number\":{},\"condition_number_def\":\"standardised_centred_unit_norm_[1,K,N]\",\"kappa_max\":{},\"chain_length_verified\":{chains_ok},\"point_chains_verified\":{point_chains_ok},\"half_slope_ratio_K\":{},\"half_slope_ratio_N\":{},\"half_slope_ratio_K_by_L\":[{}],\"valid\":{valid},\"reason\":\"{}\"}}}}",
+            shape.name(),
+            tables_json.join(","),
+            fit_points_json.join(","),
+            raw_points.join(","),
+            bn_opt(a),
+            bn_opt(t_c),
+            bn_opt(t_e),
+            bn_opt(a_se),
+            bn_opt(t_c_se),
+            bn_opt(t_e_se),
+            bn_opt(vif.map(|v| v[0])),
+            bn_opt(vif.map(|v| v[1])),
+            bn_opt(t_e_rel_se_pct),
+            rules.t_e_rel_se_max_pct,
+            bn_opt(r2),
+            bn_opt(cond),
+            rules.kappa_max,
+            bn_opt(hs_k),
+            bn_opt(hs_n),
+            per_l_json,
+            bn_json_escape(reason),
+        );
+        BnRateFit {
+            json,
+            a_ms: a,
+            t_c_ms: t_c,
+            t_e_ms: t_e,
+            valid,
+            reason: reason.to_string(),
+            n_lo: if n_lo.is_finite() { n_lo } else { 0.0 },
+            n_hi,
+        }
+    }
+
+    // --- G2b: 100B validation -----------------------------------------------------------
+
+    fn bn_run_validation(
+        shape: BnShape,
+        spec: &BTreeMap<String, String>,
+        llc_bytes: u64,
+        rate: &BnRateFit,
+        reps: usize,
+    ) -> String {
+        let allocator_mode = bn_section_cold();
+        let factor = bn_spec_f64(spec, "cells.G2b.fit_validity.table_llc_factor_min");
+        let target_bytes = (factor as u64).saturating_mul(llc_bytes);
+        let entry_bytes = shape.entry_bytes().max(1) as u64;
+        let buckets = bn_rate_buckets(target_bytes, entry_bytes, 34);
+        let (_ty, ht, counts, first) = unsafe { bn_build_fixed(shape, buckets, 34) };
+        let populated = bn_populated(&counts);
+        let mut value = vec![0u8; shape.value_bytes()];
+        bn_value_into(shape, 0, &mut value);
+        let k = 16usize.min(populated.len());
+        let mut measured = Vec::new();
+        let mut json_points = Vec::new();
+        let rng = 0x0ad1_0003_0000_0000u64 ^ (shape as u64);
+        let mut last_n = 0usize;
+        for rep in 0..reps {
+            let mut r = rng ^ rep as u64;
+            let chosen = bn_pick_buckets(&mut r, &populated, k);
+            let n: usize = chosen.iter().map(|&b| counts[b]).sum();
+            last_n = n;
+            let (bytes, us, _wall) =
+                unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
+            unsafe { bn_readd_buckets(shape, ht, &chosen, &first) };
+            let ms = us as f64 / 1000.0;
+            measured.push(ms);
+            json_points.push(format!(
+                "{{\"rep\":{rep},\"K\":{k},\"N\":{n},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6}}}",
+                bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        unsafe { hashtable_release(ht) };
+        let measured_med = bn_median(measured);
+        // Ruling 2: the 100 B validation is always predicted, even when the parent
+        // rate fit is invalid; the fit coefficients still exist unless the design is
+        // rank-deficient (the 2-D design makes that not happen).
+        let predicted = match (rate.a_ms, rate.t_c_ms, rate.t_e_ms) {
+            (Some(a), Some(tc), Some(te)) => Some(a + tc * k as f64 + te * last_n as f64),
+            _ => None,
+        };
+        let tolerance = bn_spec_f64(spec, "cells.G2b.sweep_axes.validation.tolerance_pct");
+        let within = predicted.map(|p| {
+            if p <= 0.0 {
+                false
+            } else {
+                ((measured_med - p).abs() / p) * 100.0 <= tolerance
+            }
+        });
+        assert!(
+            predicted.is_some(),
+            "g2b: the 100 B validation must be predicted (predicted_ms is never null)"
+        );
+        format!(
+            "{{\"shape\":\"{}\",\"K\":{k},\"N\":{last_n},\"allocator_mode\":\"{allocator_mode}\",\"points\":[{}],\"measured_median_ms\":{measured_med:.6},\"predicted_ms\":{},\"fit_valid\":{},\"tolerance_pct\":{tolerance:.3},\"within_tolerance\":{}}}",
+            shape.name(),
+            json_points.join(","),
+            bn_opt(predicted),
+            rate.valid,
+            match within {
+                Some(true) => "true".to_string(),
+                Some(false) => "false".to_string(),
+                None => "null".to_string(),
+            }
+        )
+    }
+
+    // --- G2b: 64 KiB byte sweep ---------------------------------------------------------
+
+    struct BnByteFit {
+        json: String,
+        t_b: Option<f64>,
+        valid: bool,
+        reason: String,
+    }
+
+    fn bn_run_byte_sweep(
+        spec: &BTreeMap<String, String>,
+        reps: usize,
+        spec_targets: &[usize],
+    ) -> BnByteFit {
+        let entry_kib = bn_spec_u64(spec, "cells.G2b.sweep_axes.bytes.entry_kib") as usize;
+        assert_eq!(
+            entry_kib, 64,
+            "g2b: the byte sweep shape supports the spec's 64 KiB entry only"
+        );
+        let targets: Vec<f64> = spec_targets.iter().map(|&t| t as f64).collect();
+        assert_eq!(
+            spec_targets, G2B_BYTE_MB,
+            "g2b: byte targets follow the gate spec"
+        );
+        let rules = bn_fit_rules(spec);
+        let (page_size, _thp) = bn_page_size_used();
+        let allocator_mode = bn_section_cold();
+        let shape = BnShape::Bytes64k;
+        let buckets = 32usize;
+        let entry = shape.entry_bytes() as f64;
+        let need = (34 * buckets) as u64 * (shape.entry_bytes() as u64);
+        bn_refuse_low_memory("g2b byte table", need + 300 * 1024 * 1024);
+        let (_ty, ht, counts, first) = unsafe { bn_build_fixed(shape, buckets, 34) };
+        let populated = bn_populated(&counts);
+        let mut value = vec![0u8; shape.value_bytes()];
+        bn_value_into(shape, 0, &mut value);
+        let mean_chain_mb = counts.iter().map(|&c| c as f64).sum::<f64>() / buckets as f64 * entry
+            / (1024.0 * 1024.0);
+        let mut raw: Vec<(f64, f64)> = Vec::new();
+        let mut med_points: Vec<(f64, f64)> = Vec::new();
+        let mut json_points = Vec::new();
+        let mut cold_checks: Vec<(f64, u64)> = Vec::new();
+        let rng = 0x0ad1_0004_0000_0000u64;
+        for &target in &targets {
+            let k = ((target / mean_chain_mb).round() as usize).clamp(1, populated.len());
+            let mut mbs = Vec::new();
+            let mut mss = Vec::new();
+            for rep in 0..reps {
+                let mut r = rng ^ ((target as u64) << 24) ^ rep as u64;
+                let chosen = bn_pick_buckets(&mut r, &populated, k);
+                let bytes: usize = chosen
+                    .iter()
+                    .map(|&b| counts[b] * shape.entry_bytes())
+                    .sum();
+                bn_section_cold();
+                let faults_before = bn_minor_faults();
+                let (_b2, us, _wall) =
+                    unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
+                let faults_after = bn_minor_faults();
+                let fault_delta = faults_before
+                    .zip(faults_after)
+                    .map(|(b, a)| a.saturating_sub(b));
+                if let Some(faults) = fault_delta {
+                    cold_checks.push((faults as f64, bytes as u64));
+                }
+                let ms = us as f64 / 1000.0;
+                let mb = bytes as f64 / (1024.0 * 1024.0);
+                raw.push((mb, ms));
+                mbs.push(mb);
+                mss.push(ms);
+                json_points.push(bn_byte_point_json(target, rep, k, mb, ms, fault_delta));
+            }
+            med_points.push((bn_median(mbs), bn_median(mss)));
+        }
+        unsafe { hashtable_release(ht) };
+        for &(faults, bytes) in &cold_checks {
+            assert!(
+                bn_cold_fresh(faults, bytes, page_size, rules.cold_fault_fraction_min),
+                "g2b byte sweep: every rep must fault its fresh pages (minor faults {faults} for {bytes} B, page size {page_size}, min fraction {})",
+                rules.cold_fault_fraction_min
+            );
+        }
+        let freshness_verified = !cold_checks.is_empty();
+        let fit = bn_linear(&med_points);
+        let r2_min = bn_spec_f64(spec, "cells.G2b.fit_validity.r2_min");
+        let intercept_min = bn_spec_f64(spec, "cells.G2b.fit_validity.intercept_min_ms");
+        let ratio_max = bn_spec_f64(spec, "cells.G2b.fit_validity.half_slope_ratio_max");
+        let (slope, intercept, r2) = match fit {
+            Some((s, i, r2)) => (Some(s), Some(i), Some(r2)),
+            None => (None, None, None),
+        };
+        let raw3: Vec<(f64, f64, f64)> = raw.iter().map(|&(b, y)| (b, 0.0, y)).collect();
+        let hs = bn_half_slope_linear(&raw3, 0);
+        let reason = if slope.is_none() {
+            "rank_deficient"
+        } else if r2.unwrap_or(0.0) < r2_min {
+            "low_r2"
+        } else if intercept.unwrap_or(f64::NEG_INFINITY) <= intercept_min {
+            "negative_intercept"
+        } else if !matches!(hs, Some(x) if x <= ratio_max) {
+            "half_slope"
+        } else {
+            "ok"
+        };
+        let valid = reason == "ok";
+        let json = format!(
+            "{{\"entry_kib\":{entry_kib},\"targets_mb\":[{}],\"allocator_mode\":\"{allocator_mode}\",\"freshness_verified\":{freshness_verified},\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_b_ms_per_mb\":{},\"r2\":{},\"half_slope_ratio_B\":{},\"valid\":{valid},\"reason\":\"{}\"}}}}",
+            spec_targets
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            json_points.join(","),
+            bn_opt(intercept),
+            bn_opt(slope),
+            bn_opt(r2),
+            bn_opt(hs),
+            bn_json_escape(reason),
+        );
+        BnByteFit {
+            json,
+            t_b: slope,
+            valid,
+            reason: reason.to_string(),
+        }
+    }
+
+    // --- G2b: single-entry captures -----------------------------------------------------
+
+    // --- host page size and freshness (gate-spec common.host_fresh_copy_probe) ---------
+
+    const BN_PAGE_SIZE_4K: u64 = 4096;
+    const BN_PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
+
+    /// The selected THP policy from a `/sys/kernel/mm/transparent_hugepage/enabled`
+    /// line such as `always [madvise] never`. The bracketed token is the current
+    /// policy; an unparseable line is returned trimmed so it never matches `always`.
+    fn bn_thp_selected(raw: &str) -> &str {
+        for tok in raw.split_whitespace() {
+            if let Some(inner) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                return inner;
+            }
+        }
+        raw.trim()
+    }
+
+    /// The spec rule: 2 MiB pages when THP is `always`, else 4 KiB.
+    fn bn_page_size_for_thp(selected: &str) -> u64 {
+        if selected == "always" {
+            BN_PAGE_SIZE_2M
+        } else {
+            BN_PAGE_SIZE_4K
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn bn_host_thp() -> Option<String> {
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .ok()
+            .map(|raw| bn_thp_selected(&raw).to_string())
+    }
+
+    #[cfg(miri)]
+    fn bn_host_thp() -> Option<String> {
+        None
+    }
+
+    /// `(page_size, thp)` for this host. Non-Linux hosts (including Windows) have no
+    /// sysfs entry and always use 4 KiB, as the spec requires.
+    fn bn_page_size_used() -> (u64, Option<String>) {
+        match bn_host_thp() {
+            Some(state) => (bn_page_size_for_thp(&state), Some(state)),
+            None => (BN_PAGE_SIZE_4K, None),
+        }
+    }
+
+    /// A cold rep faulted at least `min_fraction x s/page_size` pages (v8.4
+    /// `cold_fault_fraction_min`).
+    fn bn_cold_fresh(fault_delta: f64, bytes: u64, page_size: u64, min_fraction: f64) -> bool {
+        if page_size == 0 {
+            return false;
+        }
+        let pages = bytes as f64 / page_size as f64;
+        fault_delta.is_finite() && fault_delta >= min_fraction * pages
+    }
+
+    /// A warm rep may fault at most `max_fraction` of the pages (v8.4
+    /// `warm_fault_fraction_max`; at least two, for noise).
+    fn bn_warm_max_faults(bytes: u64, page_size: u64, max_fraction: f64) -> f64 {
+        if page_size == 0 {
+            return 2.0;
+        }
+        let pages = bytes as f64 / page_size as f64;
+        (max_fraction * pages).max(2.0)
+    }
+
+    /// The legacy `warm_median_ms` is present only when the warm object is valid;
+    /// otherwise it is null, so a consumer that ignores the object cannot read a
+    /// number that the object says is invalid.
+    fn bn_warm_median(warm_valid: bool, median: f64) -> Option<f64> {
+        warm_valid.then_some(median)
+    }
+
+    /// The byte sweep's per-rep point, including the fault delta that proves the
+    /// capture was cold (the review's traceability note).
+    fn bn_byte_point_json(
+        target_mb: f64,
+        rep: usize,
+        k: usize,
+        capture_mb: f64,
+        capture_ms: f64,
+        faults: Option<u64>,
+    ) -> String {
+        format!(
+            "{{\"target_mb\":{target_mb:.1},\"rep\":{rep},\"K\":{k},\"capture_mb\":{capture_mb:.6},\"capture_ms\":{capture_ms:.6},\"minor_faults\":{}}}",
+            bn_opt(faults.map(|f| f as f64))
+        )
+    }
+
+    /// Publication rule for a warm capture: never publish an unverified warm as
+    /// valid. `None` means the host could not count faults (e.g. the Windows FFI
+    /// failed), so warm is `{value: null, valid: false, reason: "freshness_unverified"}`.
+    fn bn_warm_publication(faults: Option<&[f64]>, max_allowed: f64) -> (bool, &'static str) {
+        match faults {
+            None => (false, "freshness_unverified"),
+            Some(fs)
+                if !fs.is_empty() && fs.iter().cloned().fold(0.0_f64, f64::max) <= max_allowed =>
+            {
+                (true, "ok")
+            }
+            Some(_) => (false, "warm_not_fresh"),
+        }
+    }
+
+    /// glibc `mallopt`, used only by the bench to make the cold path allocate fresh
+    /// mmap-backed memory and the warm path reuse freed heap pages (ruling 3). On
+    /// other platforms it is a no-op and the fault assertion is skipped.
+    #[cfg(all(not(miri), target_os = "linux", target_env = "gnu"))]
+    fn bn_mallopt(param: i32, value: i32) {
+        // encodings has no `libc` dependency; declare the symbol directly.
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        let _ = unsafe { mallopt(param, value) };
+    }
+
+    #[cfg(not(all(not(miri), target_os = "linux", target_env = "gnu")))]
+    fn bn_mallopt(_param: i32, _value: i32) {}
+
+    /// glibc `malloc_trim(0)`: release free heap chunks back to the OS. Without it,
+    /// `mallopt(M_MMAP_THRESHOLD, ...)` alone cannot make a later same-size
+    /// allocation fresh: glibc first reuses an existing free heap chunk, so a
+    /// "cold" capture would silently run on warm pages (observed for two_chain).
+    #[cfg(all(not(miri), target_os = "linux", target_env = "gnu"))]
+    fn bn_malloc_trim() {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        let _ = unsafe { malloc_trim(0) };
+    }
+
+    #[cfg(not(all(not(miri), target_os = "linux", target_env = "gnu")))]
+    fn bn_malloc_trim() {}
+
+    // glibc constants: M_TRIM_THRESHOLD = -1, M_MMAP_THRESHOLD = -3.
+    // glibc's built-in defaults; restored after the huge section so the bench's
+    // process-global allocator state never leaks into a later section.
+    const BN_MMAP_THRESHOLD_DEFAULT: i32 = 128 * 1024;
+    const BN_TRIM_THRESHOLD_DEFAULT: i32 = 128 * 1024;
+
+    fn bn_alloc_cold() {
+        // Every allocation >= 64 KiB is a fresh mmap; disabling the dynamic
+        // threshold keeps it that way across reps.
+        bn_mallopt(-3, 64 * 1024);
+    }
+
+    fn bn_alloc_warm() {
+        // Large blocks come from the heap and freed pages are retained, so the next
+        // same-size capture can reuse the pages the discarded one touched.
+        bn_mallopt(-3, 64 * 1024 * 1024);
+        bn_mallopt(-1, 256 * 1024 * 1024);
+    }
+
+    /// Restore glibc's default mmap/trim thresholds. Called after the huge section.
+    fn bn_alloc_default() {
+        bn_mallopt(-3, BN_MMAP_THRESHOLD_DEFAULT);
+        bn_mallopt(-1, BN_TRIM_THRESHOLD_DEFAULT);
+        bn_malloc_trim();
+    }
+
+    /// Whether `bn_alloc_cold`/`bn_alloc_warm` actually control the allocator.
+    fn bn_mallopt_available() -> bool {
+        cfg!(all(not(miri), target_os = "linux", target_env = "gnu"))
+    }
+
+    /// Every section sets its allocator mode explicitly and records the mode it
+    /// actually got (ruling 3). On hosts without glibc `mallopt` the mode is a
+    /// request, so it is labelled accordingly.
+    fn bn_section_cold() -> &'static str {
+        bn_alloc_cold();
+        // Releasing the free heap chunks is what actually makes the next large
+        // allocation a fresh mmap; the threshold alone would reuse them.
+        bn_malloc_trim();
+        if bn_mallopt_available() {
+            "cold"
+        } else {
+            "cold_uncontrolled"
+        }
+    }
+
+    /// This thread's cumulative minor-fault count on Linux via
+    /// `getrusage(RUSAGE_THREAD)` (per-thread, unlike `/proc/self/stat` which is the
+    /// process leader). `None` elsewhere (the warm/cold assertion is Linux-only).
+    /// It reuses the 4c latch's `preempt::Rusage` so the crate has one
+    /// `getrusage` signature (`clashing_extern_declarations`); `ru_minflt` is
+    /// `longs[4]` (maxrss, ixrss, idrss, isrss, minflt, ...).
+    #[cfg(all(not(miri), target_os = "linux", target_pointer_width = "64"))]
+    fn bn_minor_faults() -> Option<u64> {
+        use super::preempt::{RUSAGE_THREAD, Rusage, Timeval};
+        // Declared directly: encodings has no `libc` dependency.
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        const N_MINFLT: usize = 4;
+        let mut usage = Rusage {
+            ru_utime: Timeval::default(),
+            ru_stime: Timeval::default(),
+            longs: [0; 14],
+        };
+        // SAFETY: `usage` is a valid, writable `struct rusage` (64-bit layout,
+        // cross-checked against `libc` in the keyspace tests).
+        let rc = unsafe { getrusage(RUSAGE_THREAD, &mut usage) };
+        (rc == 0).then_some(usage.longs[N_MINFLT].max(0) as u64)
+    }
+
+    /// Windows: the bench thread is single-threaded during the capture, so the
+    /// process-wide `PageFaultCount` is the capture's fault count (gate-spec
+    /// `common.host_fresh_copy_probe.freshness`).
+    #[cfg(all(not(miri), target_os = "windows"))]
+    fn bn_minor_faults() -> Option<u64> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `counters` is a valid, writable PROCESS_MEMORY_COUNTERS whose
+        // `cb` is its own size.
+        let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        (ok != 0).then_some(counters.PageFaultCount as u64)
+    }
+
+    #[cfg(not(all(
+        not(miri),
+        any(
+            all(target_os = "linux", target_pointer_width = "64"),
+            target_os = "windows"
+        )
+    )))]
+    fn bn_minor_faults() -> Option<u64> {
+        None
+    }
+
+    /// One single-entry capture. Returns `(captured_bytes, capture_ms,
+    /// minor_fault_delta)`; the fault delta is measured around the command, where the
+    /// destination buffer is first touched.
+    fn bn_capture_huge(source: &[u8]) -> (u64, f64, Option<u64>) {
+        unsafe {
+            let mut ty = Box::new(h_type());
+            let ht = hashtable_create(&mut *ty);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            {
+                let mut tm = TableMut::__mint(ht);
+                for i in 0..40u32 {
+                    h_set(
+                        &mut tm,
+                        format!("f{i:03}").as_bytes(),
+                        &[b'x'; 64],
+                        entry::EXPIRY_NONE,
+                    );
+                }
+                h_set(&mut tm, b"huge", source, entry::EXPIRY_NONE);
+            }
+            let inbox = attach_ht(ht, false);
+            let mut tm = TableMut::__mint(ht);
+            let faults_before = bn_minor_faults();
+            reset_snapshot_metrics();
+            l1_command_begin();
+            assert!(h_del(&mut tm, b"huge"), "g2b huge: the entry exists");
+            l1_command_end();
+            let faults_after = bn_minor_faults();
+            let m = snapshot_metrics();
+            assert!(
+                m.l1_capture_max_bytes > 0,
+                "g2b huge: the capture copied the entry"
+            );
+            bn_drain_clone(&inbox);
+            hashtable_release(ht);
+            let delta = faults_before
+                .zip(faults_after)
+                .map(|(b, a)| a.saturating_sub(b));
+            (
+                m.l1_capture_max_bytes,
+                m.l1_stall_max_us as f64 / 1000.0,
+                delta,
+            )
+        }
+    }
+
+    struct BnHugeFit {
+        json: String,
+        t_b_huge: Option<f64>,
+        valid: bool,
+        reason: String,
+        thp: Option<String>,
+        page_size_used: u64,
+    }
+
+    /// Cold = a fresh mmap-backed destination per capture. Warm = the same process,
+    /// after one discarded capture of the same size whose buffer was dropped, so the
+    /// allocator holds the freed (already-touched) pages. The minor-fault delta must
+    /// show the difference: warm at or below `warm_fault_fraction_max` and cold at
+    /// or above `cold_fault_fraction_min` times s/page_size, where page_size follows
+    /// the gate-spec THP rule (2 MiB when THP is `always`).
+    fn bn_run_huge(
+        spec: &BTreeMap<String, String>,
+        reps: usize,
+        spec_sizes: &[usize],
+    ) -> BnHugeFit {
+        let rules = bn_fit_rules(spec);
+        let sizes = spec_sizes.to_vec();
+        assert_eq!(
+            sizes, G2B_HUGE_MIB,
+            "g2b: huge sizes follow the gate spec (never a hard-coded ladder)"
+        );
+        let (page_size, thp) = bn_page_size_used();
+        let max_mib = sizes
+            .iter()
+            .copied()
+            .max()
+            .expect("gate spec huge ladder is non-empty");
+        let mut order = sizes.clone();
+        order.sort_unstable();
+
+        struct Sz {
+            mib: usize,
+            cold: Vec<f64>,
+            warm: Vec<f64>,
+            cold_faults: Vec<f64>,
+            warm_faults: Vec<f64>,
+            cold_json: Vec<String>,
+            warm_json: Vec<String>,
+        }
+        let mut szs: Vec<Sz> = order
+            .iter()
+            .map(|&mib| Sz {
+                mib,
+                cold: Vec::new(),
+                warm: Vec::new(),
+                cold_faults: Vec::new(),
+                warm_faults: Vec::new(),
+                cold_json: Vec::new(),
+                warm_json: Vec::new(),
+            })
+            .collect();
+        let mut all_captured = true;
+
+        // Start from glibc's defaults; each phase then sets its mode explicitly.
+        bn_alloc_default();
+
+        // Phase 1: every cold capture, before any warm capture leaves a large free
+        // chunk in the heap. Cold mode makes each destination a fresh mmap.
+        bn_alloc_cold();
+        for (idx, &mib) in order.iter().enumerate() {
+            let source = vec![b'h'; mib * 1024 * 1024];
+            bn_refuse_low_memory(
+                "g2b huge entry",
+                (2 * source.len()) as u64 + 300 * 1024 * 1024,
+            );
+            for rep in 0..reps {
+                let (cb, cms, cf) = bn_capture_huge(&source);
+                all_captured = all_captured && cb > 0;
+                szs[idx].cold.push(cms);
+                if let Some(f) = cf {
+                    szs[idx].cold_faults.push(f as f64);
+                }
+                szs[idx].cold_json.push(format!(
+                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{cms:.6},\"minor_faults\":{}}}",
+                    cb as f64 / (1024.0 * 1024.0),
+                    bn_opt(cf.map(|f| f as f64))
+                ));
+            }
+        }
+
+        // Phase 2: warm. One discarded capture of the same size touches the pages and
+        // drops its buffer; the measured capture then reuses them.
+        bn_alloc_warm();
+        for (idx, &mib) in order.iter().enumerate() {
+            let source = vec![b'h'; mib * 1024 * 1024];
+            for rep in 0..reps {
+                let (db, _dms, _df) = bn_capture_huge(&source);
+                assert!(db > 0, "g2b huge: the discarded capture copied the entry");
+                let (wb, wms, wf) = bn_capture_huge(&source);
+                all_captured = all_captured && wb > 0;
+                szs[idx].warm.push(wms);
+                if let Some(f) = wf {
+                    szs[idx].warm_faults.push(f as f64);
+                }
+                szs[idx].warm_json.push(format!(
+                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{wms:.6},\"minor_faults\":{}}}",
+                    wb as f64 / (1024.0 * 1024.0),
+                    bn_opt(wf.map(|f| f as f64))
+                ));
+            }
+        }
+
+        // Do not leave the huge section's thresholds in the process-global allocator
+        // for the rate/byte/two_chain sections (ruling 3).
+        bn_alloc_default();
+
+        let mut size_json = Vec::new();
+        let mut t_b_huge = None;
+        for sz in &szs {
+            let mib = sz.mib;
+            let bytes = (mib * 1024 * 1024) as u64;
+            let cold_max = sz.cold.iter().cloned().fold(0.0f64, f64::max);
+            let warm_med = bn_median(sz.warm.clone());
+            let pages = bytes as f64 / page_size as f64;
+            let cold_fault_med =
+                (!sz.cold_faults.is_empty()).then(|| bn_median(sz.cold_faults.clone()));
+            let warm_fault_med =
+                (!sz.warm_faults.is_empty()).then(|| bn_median(sz.warm_faults.clone()));
+            let cold_min = sz.cold_faults.iter().cloned().fold(f64::INFINITY, f64::min);
+            let warm_max = sz.warm_faults.iter().cloned().fold(0.0f64, f64::max);
+            let freshness_verified = !sz.cold_faults.is_empty();
+            // Every cold rep must fault its fresh pages, when this host can count.
+            if freshness_verified {
+                assert!(
+                    bn_cold_fresh(cold_min, bytes, page_size, rules.cold_fault_fraction_min),
+                    "g2b huge {mib} MiB: every cold capture must fault its fresh pages (min minor faults {cold_min} < {})",
+                    rules.cold_fault_fraction_min * pages
+                );
+            }
+            let warm_allowed = bn_warm_max_faults(bytes, page_size, rules.warm_fault_fraction_max);
+            let warm_faults = (!sz.warm_faults.is_empty()).then_some(sz.warm_faults.as_slice());
+            let (warm_valid, warm_reason) = bn_warm_publication(warm_faults, warm_allowed);
+            // Only glibc `mallopt` can force the warm path; elsewhere the heap may
+            // return the pages to the OS, so warm is measured and published but not
+            // asserted. Never publish an unverified warm as valid.
+            if bn_mallopt_available() && warm_faults.is_some() {
+                assert!(
+                    warm_max <= warm_allowed,
+                    "g2b huge {mib} MiB: the warm capture must reuse the freed pages (max minor faults {warm_max} > {warm_allowed})"
+                );
+            }
+            let warm_value = if warm_valid {
+                bn_opt(Some(warm_med))
+            } else {
+                "null".to_string()
+            };
+            if mib == max_mib {
+                t_b_huge = Some(cold_max / mib as f64);
+            }
+            size_json.push(format!(
+                "{{\"mib\":{mib},\"cold_max_ms\":{cold_max:.6},\"warm_median_ms\":{},\"warm\":{{\"value\":{warm_value},\"valid\":{warm_valid},\"reason\":\"{warm_reason}\"}},\"freshness_verified\":{freshness_verified},\"page_size_used\":{page_size},\"cold_minor_faults_median\":{},\"warm_minor_faults_median\":{},\"cold_minor_faults_min\":{},\"warm_minor_faults_max\":{},\"expected_pages\":{pages:.0},\"cold_points\":[{}],\"warm_points\":[{}]}}",
+                bn_opt(bn_warm_median(warm_valid, warm_med)),
+                bn_opt(cold_fault_med),
+                bn_opt(warm_fault_med),
+                if sz.cold_faults.is_empty() { "null".to_string() } else { format!("{cold_min:.6}") },
+                if sz.warm_faults.is_empty() { "null".to_string() } else { format!("{warm_max:.6}") },
+                sz.cold_json.join(","),
+                sz.warm_json.join(",")
+            ));
+        }
+        let valid = all_captured && t_b_huge.is_some_and(|t| t > 0.0);
+        let reason = if valid { "ok" } else { "no_capture" };
+        let thp_json = match &thp {
+            Some(s) => format!("\"{}\"", bn_json_escape(s)),
+            None => "null".to_string(),
+        };
+        let json = format!(
+            "{{\"sizes\":[{}],\"t_b_huge_ms_per_mib\":{},\"valid\":{valid},\"reason\":\"{}\",\"allocator_mode\":\"cold_then_warm\",\"thp\":{thp_json},\"page_size_used\":{page_size}}}",
+            size_json.join(","),
+            bn_opt(t_b_huge),
+            bn_json_escape(reason)
+        );
+        BnHugeFit {
+            json,
+            t_b_huge,
+            valid,
+            reason: reason.to_string(),
+            thp,
+            page_size_used: page_size,
+        }
+    }
+
+    // --- G2b: direct k checks -----------------------------------------------------------
+
+    struct BnDirect {
+        json: String,
+        n_values: Vec<f64>,
+    }
+
+    fn bn_run_direct(
+        _spec: &BTreeMap<String, String>,
+        reps: usize,
+        spec_k: &[usize],
+        spec_mid: &[bool],
+    ) -> BnDirect {
+        let shape = BnShape::TinyHash;
+        let buckets = 2048usize;
+        let allocator_mode = bn_section_cold();
+        let k_fields = spec_k.to_vec();
+        let mid_rehash = spec_mid.to_vec();
+        assert_eq!(
+            k_fields, G2B_DIRECT_K,
+            "g2b: direct k levels follow the gate spec"
+        );
+        assert_eq!(
+            mid_rehash, G2B_DIRECT_MID,
+            "g2b: direct mid-rehash levels follow the gate spec"
+        );
+        let mut out = Vec::new();
+        let mut n_values = Vec::new();
+        for &k in &k_fields {
+            for &mid in &mid_rehash {
+                for rep in 0..reps {
+                    let (_ty, ht, counts, _first) = unsafe { bn_build_fixed(shape, buckets, 34) };
+                    // Craft `k` new fields, one per bucket 0..k.
+                    let mut keys: Vec<Option<Vec<u8>>> = vec![None; k];
+                    let mask = (buckets - 1) as u64;
+                    let mut i = 1usize << 32;
+                    let mut key = vec![0u8; shape.member_bytes()];
+                    while keys.iter().any(|x| x.is_none()) {
+                        bn_key_into(shape, i, &mut key);
+                        let b = (hashtable_gen_hash_function(&key) & mask) as usize;
+                        if b < k && keys[b].is_none() {
+                            keys[b] = Some(key.clone());
+                        }
+                        i += 1;
+                    }
+                    let keys: Vec<Vec<u8>> = keys.into_iter().map(|x| x.unwrap()).collect();
+                    let _pre_n: usize = keys
+                        .iter()
+                        .map(|kk| {
+                            let b = (hashtable_gen_hash_function(kk) & mask) as usize;
+                            counts[b]
+                        })
+                        .sum();
+                    if mid {
+                        unsafe {
+                            test_pause_rehash(ht);
+                            let target = hashtable_size(ht) + 1;
+                            assert!(
+                                hashtable_expand(ht, target),
+                                "bench: direct-check mid-rehash expansion"
+                            );
+                        }
+                    }
+                    let inbox = unsafe { attach_ht(ht, false) };
+                    if mid {
+                        unsafe { test_resume_rehash(ht) };
+                    }
+                    let mut value = vec![0u8; shape.value_bytes()];
+                    bn_value_into(shape, 0, &mut value);
+                    let (bytes, us, _wall) = unsafe {
+                        let mut tm = TableMut::__mint(ht);
+                        reset_snapshot_metrics();
+                        l1_command_begin();
+                        for kk in &keys {
+                            bn_insert(shape, &mut tm, kk, &value);
+                        }
+                        l1_command_end();
+                        let m = snapshot_metrics();
+                        (m.l1_capture_max_bytes, m.l1_stall_max_us, 0u64)
+                    };
+                    bn_drain_clone(&inbox);
+                    unsafe { hashtable_release(ht) };
+                    let n = bytes / shape.entry_bytes() as u64;
+                    n_values.push(n as f64);
+                    out.push(format!(
+                        "{{\"k\":{k},\"mid_rehash\":{mid},\"rep\":{rep},\"K\":{k},\"N\":{n},\"allocator_mode\":\"{allocator_mode}\",\"capture_mb\":{:.6},\"capture_ms\":{:.6}}}",
+                        bytes as f64 / (1024.0 * 1024.0),
+                        us as f64 / 1000.0
+                    ));
+                }
+            }
+        }
+        BnDirect {
+            json: format!("[{}]", out.join(",")),
+            n_values,
+        }
+    }
+
+    // --- G2b: two-chain ladder ----------------------------------------------------------
+
+    /// Encoded hash item length: `varint(flen) | field | varint(vlen) | value`
+    /// (no expiry). Used so the two-chain assertion checks the real captured bytes.
+    fn bn_hash_item_bytes(field_len: usize, value_len: usize) -> usize {
+        super::varint_len(field_len) + field_len + super::varint_len(value_len) + value_len
+    }
+
+    /// The spec workload (ruling 1): one two-field HSET in two distinct chains, each
+    /// target field one entry of Sigma/2 bytes (the 8-byte field name is included in
+    /// the entry size), and each chain also holds `OTHER_PER_CHAIN` small 8-byte
+    /// entries that the capture walks and that are listed in the JSON. No mid-rehash:
+    /// the captured entry count is exactly 2 + 2*OTHER_PER_CHAIN.
+    fn bn_run_two_chain(
+        spec: &BTreeMap<String, String>,
+        fork_min: f64,
+        reps: usize,
+        spec_sigmas: &[usize],
+    ) -> String {
+        const OTHER_PER_CHAIN: usize = 8;
+        const OTHER_ENTRY_BYTES: u64 = 8;
+        const BUCKETS: usize = 16;
+        let slack = bn_spec_f64(spec, "cells.G2b.fork_slack_ms");
+        let bar = fork_min + slack;
+        let cold_fraction = bn_spec_f64(
+            spec,
+            "cells.G2b.sweep_axes.huge.freshness.cold_fault_fraction_min",
+        );
+        let shape = BnShape::TinyHash;
+        let sigmas = spec_sigmas.to_vec();
+        assert_eq!(
+            sigmas, G2B_SIGMA_MIB,
+            "g2b: two_chain sigma ladder follows the gate spec (never a hard-coded ladder)"
+        );
+        let (page_size, _thp) = bn_page_size_used();
+        let allocator_mode = bn_section_cold();
+        let captured_entry_count = 2 + 2 * OTHER_PER_CHAIN;
+        let other_entries_json = format!(
+            "[{{\"chain\":0,\"count\":{OTHER_PER_CHAIN},\"entry_bytes\":{OTHER_ENTRY_BYTES}}},{{\"chain\":1,\"count\":{OTHER_PER_CHAIN},\"entry_bytes\":{OTHER_ENTRY_BYTES}}}]"
+        );
+        let mut out = Vec::new();
+        for &sigma in &sigmas {
+            let sigma_bytes = (sigma * 1024 * 1024) as u64;
+            // The spec workload: each of the two target field VALUES is Sigma/2
+            // bytes (over-the-wire HSTRLEN == Sigma/2). The captured pre-image item
+            // adds the field name and the two varint prefixes; the JSON lists them.
+            let big_value = (sigma_bytes / 2) as usize;
+            assert_eq!(
+                big_value as u64,
+                sigma_bytes / 2,
+                "two_chain: each target value must be Sigma/2 bytes"
+            );
+            let small_value = vec![b'w'; OTHER_ENTRY_BYTES as usize];
+            let big_item = bn_hash_item_bytes(8, big_value);
+            let small_item = bn_hash_item_bytes(8, OTHER_ENTRY_BYTES as usize);
+            let expected_bytes = (2 * big_item + 2 * OTHER_PER_CHAIN * small_item) as u64;
+            let mut points = Vec::new();
+            let mut all_pass = true;
+            let mut cold_faults = Vec::new();
+            for rep in 0..reps {
+                bn_refuse_low_memory("g2b two-chain", 2 * sigma_bytes + 300 * 1024 * 1024);
+                let mut ty = Box::new(bn_type(shape));
+                let ht = unsafe { hashtable_create(&mut *ty) };
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                unsafe { bn_expand_to(ht, BUCKETS) };
+                // Find one big field and OTHER small fields in each of buckets 0 and 1.
+                let mut big_keys: [Option<Vec<u8>>; 2] = [None, None];
+                let mut small_keys: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+                {
+                    let mask = (BUCKETS - 1) as u64;
+                    let mut i = 1usize << 32;
+                    while big_keys.iter().any(|x| x.is_none())
+                        || small_keys[0].len() < OTHER_PER_CHAIN
+                        || small_keys[1].len() < OTHER_PER_CHAIN
+                    {
+                        let key = bn_key(shape, i);
+                        let b = (hashtable_gen_hash_function(&key) & mask) as usize;
+                        if b < 2 {
+                            if big_keys[b].is_none() {
+                                big_keys[b] = Some(key);
+                            } else if small_keys[b].len() < OTHER_PER_CHAIN {
+                                small_keys[b].push(key);
+                            }
+                        }
+                        i += 1;
+                        assert!(i < 1usize << 40, "bench: two-chain search exhausted");
+                    }
+                }
+                let big_keys: [Vec<u8>; 2] = big_keys.map(|k| k.expect("two-chain big key"));
+                let old_big = vec![b'x'; big_value];
+                {
+                    let _hold = PolicyHold::acquire();
+                    unsafe {
+                        let mut tm = TableMut::__mint(ht);
+                        for b in 0..2 {
+                            bn_insert(shape, &mut tm, &big_keys[b], &old_big);
+                            for key in &small_keys[b] {
+                                bn_insert(shape, &mut tm, key, &small_value);
+                            }
+                        }
+                        assert_eq!(
+                            hashtable_size(ht),
+                            2 + 2 * OTHER_PER_CHAIN,
+                            "two-chain: exactly two big entries plus the listed small entries"
+                        );
+                        assert_eq!(hashtable_buckets(ht), BUCKETS);
+                    }
+                }
+                // The capture buffer (`Partial::buf`) is preallocated at attach, so
+                // the fault delta must start before `attach_ht`, not at the command.
+                // Re-assert cold mode here: glibc's dynamic mmap threshold can rise
+                // again while the table is built, so set it immediately before the
+                // capture (the huge section does the same per rep).
+                bn_section_cold();
+                let new_big = vec![b'y'; big_value];
+                let faults_before = bn_minor_faults();
+                let inbox = unsafe { attach_ht(ht, false) };
+                let (bytes, us, _wall) = unsafe {
+                    let mut tm = TableMut::__mint(ht);
+                    reset_snapshot_metrics();
+                    l1_command_begin();
+                    // One command: a two-field HSET, Sigma/2 entry bytes each.
+                    h_set(&mut tm, &big_keys[0], &new_big, entry::EXPIRY_NONE);
+                    h_set(&mut tm, &big_keys[1], &new_big, entry::EXPIRY_NONE);
+                    l1_command_end();
+                    let m = snapshot_metrics();
+                    (m.l1_capture_max_bytes, m.l1_stall_max_us, 0u64)
+                };
+                let faults_after = bn_minor_faults();
+                if let Some((b, a)) = faults_before.zip(faults_after) {
+                    cold_faults.push(a.saturating_sub(b) as f64);
+                }
+                let rep_faults = faults_before
+                    .zip(faults_after)
+                    .map(|(b, a)| a.saturating_sub(b));
+                assert_eq!(
+                    bytes,
+                    expected_bytes,
+                    "two_chain: the capture must be the two Sigma/2 entries plus the {} listed 8-byte chain entries (got {bytes} B, expected {expected_bytes} B)",
+                    2 * OTHER_PER_CHAIN
+                );
+                bn_drain_clone(&inbox);
+                unsafe { hashtable_release(ht) };
+                let ms = us as f64 / 1000.0;
+                let pass = ms <= bar;
+                all_pass &= pass;
+                points.push(format!(
+                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6},\"minor_faults\":{},\"captured_entry_count\":{captured_entry_count},\"bar_ms\":{bar:.6},\"pass\":{pass}}}",
+                    bytes as f64 / (1024.0 * 1024.0),
+                    bn_opt(rep_faults.map(|f| f as f64))
+                ));
+            }
+            if !cold_faults.is_empty() {
+                let cold_min = cold_faults.iter().cloned().fold(f64::INFINITY, f64::min);
+                // At least one full Sigma/2 entry is a fresh mmap per rep. (The
+                // clone destination may be recycled between the command's two
+                // fields, so the full 2*Sigma/2 capture need not all fault; a
+                // warmed rep still faults ~0 and fails this check.)
+                let fresh_bytes = big_value as u64;
+                assert!(
+                    bn_cold_fresh(cold_min, fresh_bytes, page_size, cold_fraction),
+                    "g2b two_chain {sigma} MiB: every rep must fault its fresh pages (min minor faults {cold_min} < {})",
+                    cold_fraction * (fresh_bytes as f64 / page_size as f64)
+                );
+            }
+            out.push(format!(
+                "{{\"sigma_mib\":{sigma},\"big_field_bytes\":8,\"big_value_bytes\":{big_value},\"big_item_bytes\":{big_item},\"two_fields\":2,\"other_entries_per_chain\":{OTHER_PER_CHAIN},\"other_entry_value_bytes\":{OTHER_ENTRY_BYTES},\"other_entry_item_bytes\":{small_item},\"captured_entry_count\":{captured_entry_count},\"expected_capture_bytes\":{expected_bytes},\"source_chain_bytes\":{sigma_bytes},\"other_entries\":{other_entries_json},\"bar_ms\":{bar:.6},\"allocator_mode\":\"{allocator_mode}\",\"freshness_verified\":{},\"all_pass_informational\":{all_pass},\"points\":[{}]}}",
+                !cold_faults.is_empty(),
+                points.join(",")
+            ));
+        }
+        format!("[{}]", out.join(","))
+    }
+
+    /// top_level_rates (gate-spec v8.4): a top-level value and every bound derived
+    /// from it are published only when every shape's fit is valid. The first
+    /// invalid shape supplies `shape_invalid:<shape>`.
+    fn bn_shape_invalid_reason(shapes: &[(&str, bool)]) -> Option<String> {
+        shapes
+            .iter()
+            .find(|(_, valid)| !valid)
+            .map(|(name, _)| format!("shape_invalid:{name}"))
+    }
+
+    /// A published rate/bound (ruling 4): `{value, valid, reason}`. An invalid fit or
+    /// a missing value is `value: null` with a reason, never a number.
+    fn bn_published_obj(value: Option<f64>, valid: bool, reason: &str) -> String {
+        if valid
+            && let Some(v) = value
+            && v.is_finite()
+        {
+            return format!("{{\"value\":{v:.6},\"valid\":true,\"reason\":\"ok\"}}");
+        }
+        format!(
+            "{{\"value\":null,\"valid\":false,\"reason\":\"{}\"}}",
+            bn_json_escape(reason)
+        )
+    }
+
+    /// A published bound: it inherits its fit's validity and is nulled when outside the
+    /// measured range of its axis (`outside_measured_range`). Returns the JSON object
+    /// and the value actually published, so the bench can assert the range rule.
+    fn bn_bound(
+        value: Option<f64>,
+        fit_valid: bool,
+        fit_reason: &str,
+        lo: f64,
+        hi: f64,
+    ) -> (String, Option<f64>) {
+        if !fit_valid || value.is_none() {
+            let reason = if fit_valid { "unavailable" } else { fit_reason };
+            return (bn_published_obj(None, false, reason), None);
+        }
+        let v = value.expect("checked above");
+        if !v.is_finite() || v < lo || v > hi {
+            return (
+                bn_published_obj(None, false, "outside_measured_range"),
+                None,
+            );
+        }
+        (bn_published_obj(Some(v), true, "ok"), Some(v))
+    }
+
+    /// G2b: rates, byte sweep, single-entry captures, direct checks and the two-chain
+    /// ladder. Every size, ladder and k level is read from the gate spec (ruling 5).
+    /// Required env: `ADR10_SPEC`, `ADR10_G2B_VALKEY_FORK_MIN_MS` and
+    /// `ADR10_G2B_FORK_MIN_SOURCE`. Optional: `ADR10_G2B_LLC_BYTES`,
+    /// `ADR10_G2B_K_LEVELS`, `ADR10_G2B_SMOKE`, `ADR10_G2B_STRICT`, `ADR10_OUT`.
+    #[test]
+    #[ignore = "ADR-0010 (c) 4e-2b fix2 G2b bench; run explicitly in release"]
+    fn g2b_capture_bench() {
+        let spec = bn_spec_required();
+        let fork_min = bn_env_f64("ADR10_G2B_VALKEY_FORK_MIN_MS")
+            .expect("g2b requires --valkey-fork-min-ms (ADR10_G2B_VALKEY_FORK_MIN_MS)");
+        assert!(fork_min > 0.0, "the fork minimum is positive");
+        let fork_min_source = bn_env("ADR10_G2B_FORK_MIN_SOURCE")
+            .expect("g2b requires --valkey-fork-min-source (provenance is mandatory)");
+        let smoke = bn_flag("ADR10_G2B_SMOKE");
+        let strict = bn_flag("ADR10_G2B_STRICT");
+        let slack = bn_spec_f64(&spec, "cells.G2b.fork_slack_ms");
+        let reps = bn_spec_u64(&spec, "cells.G2b.fit_validity.reps_min") as usize;
+        let reps_min = bn_spec_u64(&spec, "cells.G2b.fit_validity.reps_min") as usize;
+        assert!(
+            reps >= reps_min && reps >= 5,
+            "g2b: every rate fit, capture and two_chain size needs >= 5 reps"
+        );
+        let (llc_bytes, llc_source) = bn_llc_bytes();
+        hashtable_set_hash_function_seed(&ADR10_SEED);
+        hashtable_set_resize_policy(ResizePolicy::Allow);
+        // Every ladder comes from the spec; the run functions assert they use it.
+        let huge_sizes = bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.huge.mib");
+        let byte_targets = bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.bytes.mb");
+        let two_chain_sigmas = bn_spec_usize_list(&spec, "cells.G2b.two_chain.sigma_mib");
+        let direct_k = bn_spec_usize_list(&spec, "cells.G2b.direct_checks.k_fields");
+        let direct_mid = bn_spec_bool_list(&spec, "cells.G2b.direct_checks.mid_rehash");
+
+        // Single-entry captures first: the heap is still free of the large chunks the
+        // rate/byte tables would leave behind, so the cold path really is cold.
+        let huge = bn_run_huge(&spec, reps, &huge_sizes);
+        let hash_rate = bn_run_rate_shape(BnShape::TinyHash, &spec, llc_bytes, reps);
+        let set_rate = bn_run_rate_shape(BnShape::TinySet, &spec, llc_bytes, reps);
+        if strict {
+            // The method must be identifiable even when laptop noise fails the
+            // fit-validity thresholds: the 2-D design is rank-deficient exactly when
+            // the scaled condition number is infinite (the pre-fix fixed-fill sweep).
+            for f in [&hash_rate, &set_rate] {
+                assert!(
+                    f.reason != "rank_deficient" && f.reason != "ill_conditioned",
+                    "G2b: the rate design is not identifiable (rank / condition number)"
+                );
+            }
+        }
+        let val_hash = bn_run_validation(BnShape::Hash100b, &spec, llc_bytes, &hash_rate, reps);
+        let val_set = bn_run_validation(BnShape::Set100b, &spec, llc_bytes, &set_rate, reps);
+        let byte_fit = bn_run_byte_sweep(&spec, reps, &byte_targets);
+        let direct = bn_run_direct(&spec, reps, &direct_k, &direct_mid);
+        let two_chain_json = bn_run_two_chain(&spec, fork_min, reps, &two_chain_sigmas);
+
+        if strict {
+            assert_ne!(
+                byte_fit.reason, "rank_deficient",
+                "G2b: the t_b design is rank-deficient"
+            );
+            assert!(
+                huge.valid,
+                "G2b: the single-entry captures are valid ({})",
+                huge.reason
+            );
+        }
+
+        // v8.4 top_level_rates: a top-level rate and every bound derived from it is
+        // published only when EVERY shape's fit is valid; otherwise the first
+        // invalid shape supplies `shape_invalid:<shape>`. Per-shape values stay in
+        // `rates[]` regardless.
+        let top_invalid = bn_shape_invalid_reason(&[
+            (BnShape::TinyHash.name(), hash_rate.valid),
+            (BnShape::TinySet.name(), set_rate.valid),
+        ]);
+        let top_valid = top_invalid.is_none();
+        let top_reason = top_invalid.as_deref().unwrap_or("ok");
+        // Conservative top-level rate: the valid fit with the larger t_e.
+        let mut chosen = &hash_rate;
+        if top_valid && set_rate.t_e_ms.unwrap_or(f64::MIN) > hash_rate.t_e_ms.unwrap_or(f64::MIN) {
+            chosen = &set_rate;
+        }
+        let budget = fork_min + slack;
+
+        let t_c_obj = bn_published_obj(chosen.t_c_ms, top_valid, top_reason);
+        let t_e_obj = bn_published_obj(chosen.t_e_ms, top_valid, top_reason);
+        let t_b_obj = bn_published_obj(byte_fit.t_b, byte_fit.valid, &byte_fit.reason);
+        let t_b_huge_obj = bn_published_obj(huge.t_b_huge, huge.valid, &huge.reason);
+
+        // Measured N range: both rate shapes' sweeps plus the direct checks.
+        let mut n_lo = hash_rate.n_lo.min(set_rate.n_lo);
+        let mut n_hi = hash_rate.n_hi.max(set_rate.n_hi);
+        for &n in &direct.n_values {
+            n_lo = n_lo.min(n);
+            n_hi = n_hi.max(n);
+        }
+        let sigma_lo = *two_chain_sigmas.iter().min().expect("spec ladder") as f64;
+        let sigma_hi = *two_chain_sigmas.iter().max().expect("spec ladder") as f64;
+        let e_lo = *huge_sizes.iter().min().expect("spec ladder") as f64;
+        let e_hi = *huge_sizes.iter().max().expect("spec ladder") as f64;
+
+        let n_max_raw = top_valid
+            .then(|| chosen.t_e_ms.filter(|t| *t > 0.0).map(|t| budget / t))
+            .flatten();
+        let sigma_max_raw = byte_fit
+            .valid
+            .then(|| byte_fit.t_b.filter(|t| *t > 0.0).map(|t| budget / t))
+            .flatten();
+        let e_max_raw = huge
+            .valid
+            .then(|| huge.t_b_huge.filter(|t| *t > 0.0).map(|t| slack / t))
+            .flatten();
+        let (n_max_obj, n_max_pub) = bn_bound(n_max_raw, top_valid, top_reason, n_lo, n_hi);
+        let (sigma_max_obj, sigma_max_pub) = bn_bound(
+            sigma_max_raw,
+            byte_fit.valid,
+            &byte_fit.reason,
+            sigma_lo,
+            sigma_hi,
+        );
+        let (e_max_obj, e_max_pub) = bn_bound(e_max_raw, huge.valid, &huge.reason, e_lo, e_hi);
+
+        // The range rule is a method invariant, not just formatting: a published bound
+        // that is outside its measured axis is a bug (finding 4).
+        if let Some(v) = n_max_pub {
+            assert!(
+                v >= n_lo && v <= n_hi,
+                "G2b: n_max {v} published outside the measured N range [{n_lo}, {n_hi}]"
+            );
+        }
+        if let Some(v) = sigma_max_pub {
+            assert!(
+                v >= sigma_lo && v <= sigma_hi,
+                "G2b: sigma_max_mb {v} published outside the measured sigma range [{sigma_lo}, {sigma_hi}]"
+            );
+        }
+        if let Some(v) = e_max_pub {
+            assert!(
+                v >= e_lo && v <= e_hi,
+                "G2b: e_max_mib {v} published outside the measured capture range [{e_lo}, {e_hi}]"
+            );
+        }
+
+        let pvm = format!("[{val_hash},{val_set}]");
+        let thp_json = match &huge.thp {
+            Some(s) => format!("\"{}\"", bn_json_escape(s)),
+            None => "null".to_string(),
+        };
+        let out = format!(
+            "{{\"schema\":\"ferrokv.adr0010.4e2b.g2b.v2\",\"method\":\"2d_K_L_rates\",\"method_change\":\"K is swept on each chain length L from cells.G2b.fit_validity.chain_lengths (N=L*K would be collinear at one fixed fill); the fit uses the measured N with nominal N=K*L and measured/nominal reported per point; the standardised condition number of [1,K,N] (intercept kept, other columns centred and unit-norm) must be <= cells.G2b.fit_validity.kappa_max; t_c<0 or t_e<0 is negative_rate; 100*se(t_e)/t_e above cells.G2b.fit_validity.t_e_rel_se_max_pct is t_e_se; a table whose measured mean chain length or a K>=16 point whose mean N is outside cells.G2b.fit_validity.chain_length_tolerance_pct is chain_length_unverified; top-level rates and n_max are published only when every shape fit is valid (cells.G2b.top_level_rates)\",\"fork_min_ms\":{fork_min:.6},\"fork_min_source\":\"{}\",\"smoke\":{smoke},\"fork_slack_ms\":{slack:.6},\"reps\":{reps},\"llc_bytes\":{llc_bytes},\"llc_source\":\"{}\",\"thp\":{thp_json},\"page_size_used\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"t_b_ms_per_mb\":{},\"t_b_huge_ms_per_mib\":{},\"n_max\":{},\"sigma_max_mb\":{},\"e_max_mib\":{},\"n_range\":{{\"lo\":{n_lo:.3},\"hi\":{n_hi:.3}}},\"sigma_range_mib\":{{\"lo\":{sigma_lo:.3},\"hi\":{sigma_hi:.3}}},\"huge_range_mib\":{{\"lo\":{e_lo:.3},\"hi\":{e_hi:.3}}},\"bounds_informational\":true,\"rates\":[{},{}],\"validation_100b\":{},\"predicted_vs_measured\":{},\"byte_sweep\":{},\"huge\":{},\"direct_checks\":{},\"two_chain\":{}}}",
+            bn_json_escape(&fork_min_source),
+            bn_json_escape(&llc_source),
+            huge.page_size_used,
+            t_c_obj,
+            t_e_obj,
+            t_b_obj,
+            t_b_huge_obj,
+            n_max_obj,
+            sigma_max_obj,
+            e_max_obj,
+            hash_rate.json,
+            set_rate.json,
+            pvm,
+            pvm,
+            byte_fit.json,
+            huge.json,
+            direct.json,
+            two_chain_json,
+        );
+        println!("ADR10_G2B {out}");
+        if let Some(path) = bn_env("ADR10_OUT") {
+            std::fs::write(&path, format!("{out}\n")).expect("write g2b json");
+        }
+    }
+
+    fn bn_json_escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    // --- G10 step -----------------------------------------------------------------------
+
+    fn bn_pump_budget(inbox: &Arc<super::CloneInbox>, budget_us: u64, wait: bool) {
+        let mut guard = 0u32;
+        while open_count() > 0 {
+            let deadline = Instant::now() + Duration::from_micros(budget_us);
+            if wait {
+                pump_wait(deadline);
+            } else {
+                pump(deadline);
+            }
+            while inbox.pop().is_some() {}
+            guard += 1;
+            assert!(guard < 10_000_000, "bench: pump did not seal");
+        }
+    }
+
+    struct G10Run {
+        metrics: super::SnapshotMetrics,
+        samples: Vec<StepSample>,
+    }
+
+    /// One G10 run: copy path (`copy == true`) or the adopted pinned-reclaim path.
+    fn bn_g10_run(copy: bool, huge: &[u8], budget_us: u64, wait: bool) -> G10Run {
+        unsafe {
+            if copy {
+                let mut ty = Box::new(h_type());
+                let ht = hashtable_create(&mut *ty);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                {
+                    let mut tm = TableMut::__mint(ht);
+                    for i in 0..40u32 {
+                        h_set(
+                            &mut tm,
+                            format!("f{i:03}").as_bytes(),
+                            &[b'x'; 64],
+                            entry::EXPIRY_NONE,
+                        );
+                    }
+                    h_set(&mut tm, b"huge", huge, entry::EXPIRY_NONE);
+                }
+                let inbox = attach_ht(ht, false);
+                reset_snapshot_metrics();
+                step_probe_start();
+                bn_pump_budget(&inbox, budget_us, wait);
+                let samples = step_probe_take();
+                let metrics = snapshot_metrics();
+                hashtable_release(ht);
+                G10Run { metrics, samples }
+            } else {
+                let _cap = BioCapture::install();
+                let ty = shared_h_type();
+                let ht = hashtable_create(ty);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                {
+                    let mut tm = TableMut::__mint(ht);
+                    for i in 0..40u32 {
+                        h_set(
+                            &mut tm,
+                            format!("g{i:03}").as_bytes(),
+                            &[b'y'; 64],
+                            entry::EXPIRY_NONE,
+                        );
+                    }
+                    h_set(&mut tm, b"huge", huge, entry::EXPIRY_NONE);
+                }
+                let inbox = attach_ht(ht, false);
+                hashtable_release(ht);
+                reset_snapshot_metrics();
+                step_probe_start();
+                bn_pump_budget(&inbox, budget_us, wait);
+                let samples = step_probe_take();
+                let metrics = snapshot_metrics();
+                let jobs = take_bio_jobs();
+                while inbox.pop().is_some() {}
+                run_jobs(jobs);
+                G10Run { metrics, samples }
+            }
+        }
+    }
+
+    fn bn_step_summary(samples: &[StepSample]) -> String {
+        let walls: Vec<u64> = samples.iter().map(|s| s.wall_us).collect();
+        let cpus: Vec<u64> = samples.iter().filter_map(|s| s.cpu_us).collect();
+        let off: Vec<u64> = samples
+            .iter()
+            .filter_map(|s| s.cpu_us.map(|c| s.wall_us.saturating_sub(c)))
+            .collect();
+        if cpus.is_empty() {
+            format!(
+                "{{\"steps\":{},\"wall_max_us\":{},\"wall_p999_us\":{},\"cpu_available\":false}}",
+                walls.len(),
+                walls.iter().copied().max().unwrap_or(0),
+                bn_p999(&walls)
+            )
+        } else {
+            format!(
+                "{{\"steps\":{},\"wall_max_us\":{},\"wall_p999_us\":{},\"cpu_max_us\":{},\"cpu_p999_us\":{},\"off_cpu_max_us\":{},\"off_cpu_p999_us\":{},\"cpu_available\":true}}",
+                walls.len(),
+                walls.iter().copied().max().unwrap_or(0),
+                bn_p999(&walls),
+                cpus.iter().copied().max().unwrap_or(0),
+                bn_p999(&cpus),
+                off.iter().copied().max().unwrap_or(0),
+                bn_p999(&off)
+            )
+        }
+    }
+
+    /// G10-step: copy and reclaim paths under the four production pump budgets, with
+    /// `g10_invariant_pass` and `ceiling_trigger_pass` evaluated exactly as the YAML
+    /// defines them, plus the per-step wall/CPU max and p99.9 over `reps` (>= 3).
+    #[test]
+    #[ignore = "ADR-0010 (c) 4e-2b fix1 G10 step bench; run explicitly in release"]
+    fn g10_step_bench() {
+        let spec = bn_spec_required();
+        let ceiling = bn_spec_u64(&spec, "cells.G10.ceiling_us");
+        let trigger = bn_spec_u64(&spec, "cells.G10.copy_step_ceiling_trigger_us");
+        let invariant_max = bn_spec_u64(&spec, "cells.G10.invariant_max_us");
+        let floor = bn_spec_u64(&spec, "cells.G10.ceiling_min_us_for_red");
+        let regimes = [
+            (
+                "ceiling",
+                bn_spec_u64(&spec, "cells.G2b.pump_regimes_for_g10_step.ceiling_us"),
+                false,
+            ),
+            (
+                "cap",
+                bn_spec_u64(&spec, "cells.G2b.pump_regimes_for_g10_step.cap_us"),
+                false,
+            ),
+            (
+                "idle",
+                bn_spec_u64(&spec, "cells.G2b.pump_regimes_for_g10_step.idle_us"),
+                false,
+            ),
+            (
+                "wait",
+                bn_spec_u64(&spec, "cells.G2b.pump_regimes_for_g10_step.wait_us"),
+                true,
+            ),
+        ];
+        // The wire-op ladder is the spec's; the step bench defaults to its largest
+        // size (a single huge entry) instead of a hard-coded constant.
+        let wire_sizes = bn_spec_usize_list(&spec, "cells.G10.wire_ops.sizes_mib");
+        let default_mib = *wire_sizes.iter().max().expect("wire ladder");
+        let mib = bn_env_usize("ADR10_G10_MIB").unwrap_or(default_mib);
+        assert!((1..=64).contains(&mib), "G10 step entry is 1..64 MiB");
+        let reps = bn_env_usize("ADR10_G10_REPS").unwrap_or(3).max(3);
+        let strict = bn_flag("ADR10_G10_STRICT");
+        let huge = vec![b'k'; mib * 1024 * 1024];
+
+        let mut regime_json = Vec::new();
+        let mut all_invariant = true;
+        let mut all_trigger_pass = true;
+        for (name, budget, wait) in regimes {
+            let mut path_json = Vec::new();
+            for copy in [true, false] {
+                let mut copy_step_max = 0u64;
+                let mut pump_call_max = 0u64;
+                let mut samples = Vec::new();
+                for _ in 0..reps {
+                    let run = bn_g10_run(copy, &huge, budget, wait);
+                    assert!(
+                        !run.samples.is_empty(),
+                        "G10: the probe recorded no copy step"
+                    );
+                    assert!(
+                        run.metrics.pump_call_max_us >= run.metrics.copy_step_max_us,
+                        "G10: a pump call must contain its max step"
+                    );
+                    copy_step_max = copy_step_max.max(run.metrics.copy_step_max_us);
+                    pump_call_max = pump_call_max.max(run.metrics.pump_call_max_us);
+                    samples.extend(run.samples);
+                }
+                // formulas.g10_invariant: pump <= ceiling + step AND ceiling + step <= max.
+                let invariant = pump_call_max <= ceiling + copy_step_max
+                    && ceiling + copy_step_max <= invariant_max;
+                // cells.G10.ceiling_trigger: a step over the trigger fails G10 for the run.
+                let trigger_pass = copy_step_max <= trigger;
+                // formulas.g10_ceiling_rule: lower the ceiling, never raise; floor check.
+                let after = ceiling.min(invariant_max.saturating_sub(copy_step_max));
+                all_invariant &= invariant;
+                all_trigger_pass &= trigger_pass;
+                path_json.push(format!(
+                    "{{\"copy_step_max_us\":{copy_step_max},\"pump_call_max_us\":{pump_call_max},\"g10_invariant_pass\":{invariant},\"ceiling_trigger_pass\":{trigger_pass},\"ceiling_after_rule_us\":{after},\"ceiling_below_floor\":{},\"step\":{}}}",
+                    after < floor,
+                    bn_step_summary(&samples)
+                ));
+            }
+            regime_json.push(format!(
+                "{{\"regime\":\"{name}\",\"budget_us\":{budget},\"source\":\"{}\",\"copy\":{},\"reclaim\":{}}}",
+                if wait { "wait" } else { "tick" },
+                path_json[0],
+                path_json[1]
+            ));
+        }
+        let out = format!(
+            "{{\"schema\":\"ferrokv.adr0010.4e2b.g10.v2\",\"huge_mib\":{mib},\"reps\":{reps},\"ceiling_us\":{ceiling},\"copy_step_ceiling_trigger_us\":{trigger},\"invariant_max_us\":{invariant_max},\"ceiling_floor_us\":{floor},\"regimes\":[{}],\"g10_invariant_pass_all\":{all_invariant},\"ceiling_trigger_pass_all\":{all_trigger_pass}}}",
+            regime_json.join(",")
+        );
+        println!("ADR10_G10 {out}");
+        if let Some(path) = bn_env("ADR10_OUT") {
+            std::fs::write(&path, format!("{out}\n")).expect("write g10 json");
+        }
+        if strict {
+            assert!(all_invariant, "G10: g10_invariant_pass is false ({out})");
+            assert!(
+                all_trigger_pass,
+                "G10: ceiling_trigger_pass is false ({out})"
+            );
         }
     }
 }
